@@ -38,3 +38,13 @@ out/
 
 ### Kotlin ###
 .kotlin
+
+.gradle/
+.kotlin/
+build/
+.idea/
+*.iml
+.DS_Store
+.env
+.env.*
+!.env.example
