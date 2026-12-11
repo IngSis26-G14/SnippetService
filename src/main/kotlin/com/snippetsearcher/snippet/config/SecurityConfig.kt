@@ -89,6 +89,28 @@ class SecurityConfig {
                     "/snippets/*/execute"
                 ).authenticated()
 
+                it.requestMatchers(
+                    HttpMethod.POST,
+                    "/snippets/*/tests",
+                    "/snippets/*/tests/*/execute"
+                ).authenticated()
+
+                it.requestMatchers(
+                    HttpMethod.GET,
+                    "/snippets/*/tests",
+                    "/snippets/*/tests/*"
+                ).authenticated()
+
+                it.requestMatchers(
+                    HttpMethod.PUT,
+                    "/snippets/*/tests/*"
+                ).authenticated()
+
+                it.requestMatchers(
+                    HttpMethod.DELETE,
+                    "/snippets/*/tests/*"
+                ).authenticated()
+
                 it.anyRequest().denyAll()
             }
             .oauth2ResourceServer {

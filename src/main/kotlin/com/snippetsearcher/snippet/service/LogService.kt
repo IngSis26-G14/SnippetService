@@ -15,6 +15,7 @@ import com.snippetsearcher.snippet.repository.TagRepository
 import org.springframework.stereotype.Service
 import java.time.LocalDateTime
 import java.util.UUID
+import org.springframework.transaction.annotation.Transactional
 
 @Service
 class LogService(
@@ -116,6 +117,7 @@ class LogService(
     }
 
     // Resultado de la ejecución de un test
+    @Transactional
     fun logTestExecution(
         test: Test,
         actualOutput: String,

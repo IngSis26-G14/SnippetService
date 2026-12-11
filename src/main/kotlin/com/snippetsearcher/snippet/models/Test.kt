@@ -16,6 +16,7 @@ import java.util.UUID
 @Entity
 @Table(name = "Test")
 data class Test(
+
     @Id
     val id: UUID,
 
@@ -23,7 +24,7 @@ data class Test(
     @JoinColumn(name = "snippet_id", nullable = false)
     val snippet: Snippet,
 
-    val name: String,
+    var name: String,
 
     @ElementCollection
     @CollectionTable(
@@ -32,7 +33,7 @@ data class Test(
     )
     @OrderColumn(name = "position")
     @Column(name = "input_value")
-    val input: List<String> = emptyList(),
+    var input: List<String> = emptyList(),
 
     @ElementCollection
     @CollectionTable(
@@ -41,7 +42,7 @@ data class Test(
     )
     @OrderColumn(name = "position")
     @Column(name = "output_value")
-    val output: List<String> = emptyList(),
+    var output: List<String> = emptyList(),
 
     @OneToMany(mappedBy = "test")
     val logs: Set<Log> = emptySet(),
