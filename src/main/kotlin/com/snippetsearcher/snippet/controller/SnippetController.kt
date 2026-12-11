@@ -18,6 +18,9 @@ import org.springframework.web.bind.annotation.GetMapping
 import org.springframework.web.bind.annotation.PathVariable
 import org.springframework.web.bind.annotation.RequestParam
 import java.util.UUID
+import com.snippetsearcher.snippet.dto.SnippetUIUpdateRequest
+import org.springframework.web.bind.annotation.PutMapping
+import org.springframework.web.bind.annotation.DeleteMapping
 
 @RestController
 @RequestMapping("/snippets")
@@ -92,6 +95,35 @@ class SnippetController(
             compliance = compliance,
             sortBy = sortBy,
             direction = direction,
+        )
+    }
+
+    @PutMapping("/{snippetId}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    fun updateSnippet(
+        @PathVariable snippetId: UUID,
+
+        @Valid @RequestBody request: SnippetUIUpdateRequest,
+
+        @AuthenticationPrincipal jwt: Jwt,
+    ) {
+        snippetService.updateSnippet(
+            snippetId,
+            request,
+            jwt,
+        )
+    }
+
+    @DeleteMapping("/{snippetId}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    fun deleteSnippet(
+        @PathVariable snippetId: UUID,
+
+        @AuthenticationPrincipal jwt: Jwt,
+    ) {
+        snippetService.deleteSnippet(
+            snippetId,
+            jwt,
         )
     }
 }

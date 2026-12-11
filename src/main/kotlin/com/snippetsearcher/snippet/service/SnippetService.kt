@@ -21,6 +21,7 @@ import com.snippetsearcher.snippet.dto.paginatedsnippets.PaginatedSnippetsRespon
 import com.snippetsearcher.snippet.dto.paginatedsnippets.SnippetResponse
 import org.springframework.data.domain.PageRequest
 import org.springframework.data.domain.Sort
+import com.snippetsearcher.snippet.dto.SnippetUIUpdateRequest
 
 @Service
 class SnippetService(
@@ -30,6 +31,7 @@ class SnippetService(
     private val assetServiceClient: AssetServiceClient,
     private val printScriptServiceClient: PrintScriptServiceClient,
     private val logService: LogService,
+    private val snippetPersistenceService: SnippetPersistenceService,
 ) {
 
     private val logger = LoggerFactory.getLogger(
@@ -346,5 +348,167 @@ class SnippetService(
             count = result.totalElements,
             snippets = snippets,
         )
+    }
+
+    fun updateSnippet(
+        snippetId: UUID,
+        request: SnippetUIUpdateRequest,
+        jwt: Jwt,
+    ) {
+
+        // 1. Verify write permission
+        val permission = authServiceClient.getPermission(
+            snippetId,
+            jwt,
+        )
+
+        if (!permission.canWrite) {
+            throw ResponseStatusException(
+                HttpStatus.FORBIDDEN,
+                "You do not have permission to modify this snippet"
+            )
+        }
+
+        // 2. Retrieve existing snippet
+        val snippet = snippetRepository
+            .findByIdWithLanguage(snippetId)
+            ?: throw ResponseStatusException(
+                HttpStatus.NOT_FOUND,
+                "Snippet not found"
+            )
+
+        // 3. Validate the new source code
+        val validation = printScriptServiceClient.validate(
+            content = request.content,
+            version = snippet.version,
+        )
+
+        if (!validation.valid) {
+            throw SnippetValidationException(
+                "Invalid PrintScript source code",
+                validation.errors,
+            )
+        }
+
+        // 4. Retrieve the previous source code
+        val previousContent = assetServiceClient.getAsset(
+            snippetId
+        )
+
+        // 5. Overwrite the existing asset
+        assetServiceClient.storeAsset(
+            snippetId,
+            request.content,
+        )
+
+        // 6. Update database metadata
+        try {
+
+            snippetPersistenceService.markUpdated(snippetId)
+
+        } catch (ex: Exception) {
+
+            // Attempt to restore the previous source code
+            runCatching {
+                assetServiceClient.storeAsset(
+                    snippetId,
+                    previousContent,
+                )
+            }.onFailure {
+                logger.error(
+                    "Failed to restore asset for snippet {}",
+                    snippetId,
+                    it,
+                )
+            }
+
+            throw ex
+        }
+    }
+
+    fun deleteSnippet(
+        snippetId: UUID,
+        jwt: Jwt,
+    ) {
+
+        // 1. Verify ownership
+        val permission = authServiceClient.getPermission(
+            snippetId,
+            jwt,
+        )
+
+        if (!permission.isOwner) {
+            throw ResponseStatusException(
+                HttpStatus.FORBIDDEN,
+                "Only the owner can delete this snippet"
+            )
+        }
+
+        // 2. Check that the snippet exists
+        val snippet = snippetRepository
+            .findByIdWithLanguage(snippetId)
+
+        // Allows cleanup of remaining permissions if
+        // metadata was deleted during an earlier attempt.
+        if (snippet == null) {
+            authServiceClient.unregisterSnippet(
+                snippetId,
+                jwt,
+            )
+            return
+        }
+
+        // 3. Retrieve the current source code
+        val previousContent = assetServiceClient.getAsset(
+            snippetId
+        )
+
+        // 4. Delete the source code
+        assetServiceClient.deleteAsset(snippetId)
+
+        // 5. Delete database metadata and related records
+        try {
+
+            snippetPersistenceService.deleteSnippetMetadata(
+                snippetId
+            )
+
+        } catch (ex: Exception) {
+
+            // Attempt to restore the deleted asset
+            runCatching {
+                assetServiceClient.storeAsset(
+                    snippetId,
+                    previousContent,
+                )
+            }.onFailure {
+                logger.error(
+                    "Failed to restore deleted asset for snippet {}",
+                    snippetId,
+                    it,
+                )
+            }
+
+            throw ex
+        }
+
+        // 6. Remove permissions from auth-service
+        try {
+
+            authServiceClient.unregisterSnippet(
+                snippetId,
+                jwt,
+            )
+
+        } catch (ex: Exception) {
+
+            logger.error(
+                "Failed to unregister permissions for snippet {}",
+                snippetId,
+                ex,
+            )
+
+            throw ex
+        }
     }
 }
