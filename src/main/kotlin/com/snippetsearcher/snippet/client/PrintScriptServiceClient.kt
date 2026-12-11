@@ -12,6 +12,10 @@ import org.springframework.web.client.RestClientException
 import org.springframework.web.server.ResponseStatusException
 import com.snippetsearcher.snippet.dto.validation.ExecutionRequest
 import com.snippetsearcher.snippet.dto.validation.ExecutionResponse
+import com.snippetsearcher.snippet.dto.validation.CodeAnalysisRequest
+import com.snippetsearcher.snippet.dto.validation.FormatResponse
+import com.snippetsearcher.snippet.dto.validation.LintResponse
+import tools.jackson.databind.JsonNode
 
 @Component
 class PrintScriptServiceClient(
@@ -108,6 +112,62 @@ class PrintScriptServiceClient(
                 ?: throw ResponseStatusException(
                     HttpStatus.BAD_GATEWAY,
                     "Empty execution response from PrintScriptService"
+                )
+        }
+    }
+
+    fun format(
+        content: String,
+        version: String,
+        rules: Map<String, JsonNode>,
+    ): FormatResponse {
+
+        val request = CodeAnalysisRequest(
+            version = version,
+            content = content,
+            rules = rules,
+        )
+
+        return callPrintScriptService {
+
+            client.post()
+                .uri("/api/printscript/format")
+                .contentType(MediaType.APPLICATION_JSON)
+                .accept(MediaType.APPLICATION_JSON)
+                .body(request)
+                .retrieve()
+                .body(FormatResponse::class.java)
+                ?: throw ResponseStatusException(
+                    HttpStatus.BAD_GATEWAY,
+                    "Empty formatting response"
+                )
+        }
+    }
+
+    fun lint(
+        content: String,
+        version: String,
+        rules: Map<String, JsonNode>,
+    ): LintResponse {
+
+        val request = CodeAnalysisRequest(
+            version = version,
+            content = content,
+            rules = rules,
+        )
+
+        return callPrintScriptService {
+
+            client.post()
+                .uri("/api/printscript/lint")
+                .contentType(MediaType.APPLICATION_JSON)
+                .accept(MediaType.APPLICATION_JSON)
+                .body(request)
+                .retrieve()
+                .body(LintResponse::class.java)
+                ?: throw ResponseStatusException(
+                    HttpStatus.BAD_GATEWAY,
+                    "Empty linting response"
                 )
         }
     }

@@ -89,6 +89,7 @@ class LogService(
     }
 
     // Resultado del formateo de un snippet
+    @Transactional
     fun logFormatting(
         snippet: Snippet,
         formattedCode: String,
@@ -310,5 +311,73 @@ class LogService(
             val lintStatus = getLatestLintStatus(snippetId)
             lintStatus.status == compliance
         }
+    }
+
+    @Transactional
+    fun logLinting(
+        snippet: Snippet,
+        violations: List<ValidationError>,
+    ): Log {
+
+        val tag =
+            tagRepository.findByName("lint")
+                ?: throw IllegalStateException(
+                    "Tag 'lint' not found"
+                )
+
+        val log = Log(
+            id = UUID.randomUUID(),
+            tag = tag,
+            snippet = snippet,
+            test = null,
+            date = LocalDateTime.now(),
+        )
+
+        val savedLog = logRepository.save(log)
+
+        val status = if (violations.isEmpty()) {
+            "valid"
+        } else {
+            "invalid"
+        }
+
+        saveData(
+            savedLog,
+            "status",
+            status,
+        )
+
+        violations.forEachIndexed { index, error ->
+
+            saveData(
+                savedLog,
+                "error_${index}_message",
+                error.message,
+            )
+
+            saveData(
+                savedLog,
+                "error_${index}_rule",
+                error.rule,
+            )
+
+            error.line?.let {
+                saveData(
+                    savedLog,
+                    "error_${index}_line",
+                    it.toString(),
+                )
+            }
+
+            error.column?.let {
+                saveData(
+                    savedLog,
+                    "error_${index}_column",
+                    it.toString(),
+                )
+            }
+        }
+
+        return savedLog
     }
 }

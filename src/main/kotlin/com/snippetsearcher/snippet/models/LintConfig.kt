@@ -14,5 +14,5 @@ data class LintConfig(
     @Column(nullable = false)
     val userId: String,
     @Column(nullable = false, columnDefinition = "TEXT")
-    val config: String, // JSON string with linting rules
+    var config: String
 )

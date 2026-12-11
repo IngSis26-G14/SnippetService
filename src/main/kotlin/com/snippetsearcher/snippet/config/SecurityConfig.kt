@@ -111,6 +111,26 @@ class SecurityConfig {
                     "/snippets/*/tests/*"
                 ).authenticated()
 
+                it.requestMatchers(
+                    HttpMethod.GET,
+                    "/config/format",
+                    "/config/lint",
+                    "/snippets/*/lint",
+                    "/snippets/*/download"
+                ).authenticated()
+
+                it.requestMatchers(
+                    HttpMethod.PUT,
+                    "/config/format",
+                    "/config/lint"
+                ).authenticated()
+
+                it.requestMatchers(
+                    HttpMethod.POST,
+                    "/snippets/*/format",
+                    "/snippets/*/lint"
+                ).authenticated()
+
                 it.anyRequest().denyAll()
             }
             .oauth2ResourceServer {

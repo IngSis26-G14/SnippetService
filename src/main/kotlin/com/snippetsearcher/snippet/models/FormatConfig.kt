@@ -14,5 +14,4 @@ data class FormatConfig(
     @Column(nullable = false)
     val userId: String,
     @Column(nullable = false, columnDefinition = "TEXT")
-    val config: String, // JSON string with formatting rules
-)
+    var config: String)
