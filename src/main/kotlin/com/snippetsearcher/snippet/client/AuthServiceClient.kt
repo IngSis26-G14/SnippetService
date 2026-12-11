@@ -16,6 +16,9 @@ import org.springframework.web.client.RestClientResponseException
 import org.springframework.web.client.ResourceAccessException
 import org.springframework.web.server.ResponseStatusException
 import java.util.UUID
+import com.snippetsearcher.snippet.dto.FoundUsersDto
+import com.snippetsearcher.snippet.dto.GrantPermissionRequest
+import org.springframework.http.MediaType
 
 @Component
 class AuthServiceClient(
@@ -170,17 +173,21 @@ class AuthServiceClient(
             )
         } catch (ex: RestClientResponseException) {
             val status = when (ex.statusCode.value()) {
+
+                400 -> HttpStatus.BAD_REQUEST
+
                 401 -> if (internal) {
                     HttpStatus.BAD_GATEWAY
                 } else {
                     HttpStatus.UNAUTHORIZED
                 }
+
                 403 -> HttpStatus.FORBIDDEN
                 404 -> HttpStatus.NOT_FOUND
                 409 -> HttpStatus.CONFLICT
+
                 else -> HttpStatus.BAD_GATEWAY
             }
-
             throw ResponseStatusException(
                 status,
                 "Auth-service rejected the request"
@@ -190,6 +197,109 @@ class AuthServiceClient(
                 HttpStatus.BAD_GATEWAY,
                 "Invalid response from auth-service"
             )
+        }
+    }
+
+    fun searchUsers(
+        email: String,
+        page: Int,
+        pageSize: Int,
+        jwt: Jwt,
+    ): FoundUsersDto {
+
+        authenticatedUserProvider.getUserId(jwt)
+
+        return callAuthService {
+            client.get()
+                .uri { builder ->
+                    builder
+                        .path("/users")
+                        .queryParam("email", "{email}")
+                        .queryParam("page", page)
+                        .queryParam("pageSize", pageSize)
+                        .build(email)
+                }
+                .headers {
+                    it.setBearerAuth(jwt.tokenValue)
+                }
+                .retrieve()
+                .body(FoundUsersDto::class.java)
+                ?: emptyResponse()
+        }
+    }
+
+    fun grantPermission(
+        snippetId: UUID,
+        targetUserEmail: String,
+        jwt: Jwt,
+    ) {
+
+        authenticatedUserProvider.getUserId(jwt)
+
+        callAuthService {
+            client.post()
+                .uri("/permissions/grant")
+                .headers {
+                    it.setBearerAuth(jwt.tokenValue)
+                }
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(
+                    GrantPermissionRequest(
+                        snippetId = snippetId,
+                        targetUserEmail = targetUserEmail,
+                    )
+                )
+                .retrieve()
+                .toBodilessEntity()
+        }
+    }
+
+    fun getSharedUsers(
+        snippetId: UUID,
+        jwt: Jwt,
+    ): List<SnippetPermissionInformation> {
+
+        authenticatedUserProvider.getUserId(jwt)
+
+        return callAuthService {
+            client.get()
+                .uri(
+                    "/permissions/{snippetId}/users",
+                    snippetId,
+                )
+                .headers {
+                    it.setBearerAuth(jwt.tokenValue)
+                }
+                .retrieve()
+                .body(
+                    object : ParameterizedTypeReference<
+                            List<SnippetPermissionInformation>
+                            >() {}
+                )
+                ?: emptyResponse()
+        }
+    }
+
+    fun revokePermission(
+        snippetId: UUID,
+        targetUserId: String,
+        jwt: Jwt,
+    ) {
+
+        authenticatedUserProvider.getUserId(jwt)
+
+        callAuthService {
+            client.delete()
+                .uri(
+                    "/permissions/{snippetId}/users/{userId}",
+                    snippetId,
+                    targetUserId,
+                )
+                .headers {
+                    it.setBearerAuth(jwt.tokenValue)
+                }
+                .retrieve()
+                .toBodilessEntity()
         }
     }
 }
