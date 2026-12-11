@@ -46,6 +46,11 @@ class SecurityConfig {
                     "/auth/permissions/*"
                 ).authenticated()
 
+                it.requestMatchers(
+                    HttpMethod.POST,
+                    "/snippets"
+                ).authenticated()
+
                 it.anyRequest().denyAll()
             }
             .oauth2ResourceServer {
