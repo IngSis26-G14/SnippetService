@@ -83,6 +83,12 @@ class SecurityConfig {
                     "/snippets/*/users/*"
                 ).authenticated()
 
+                it.requestMatchers(
+                    HttpMethod.POST,
+                    "/snippets/*/share",
+                    "/snippets/*/execute"
+                ).authenticated()
+
                 it.anyRequest().denyAll()
             }
             .oauth2ResourceServer {

@@ -10,6 +10,8 @@ import org.springframework.web.client.RestClient
 import org.springframework.web.client.ResourceAccessException
 import org.springframework.web.client.RestClientException
 import org.springframework.web.server.ResponseStatusException
+import com.snippetsearcher.snippet.dto.validation.ExecutionRequest
+import com.snippetsearcher.snippet.dto.validation.ExecutionResponse
 
 @Component
 class PrintScriptServiceClient(
@@ -79,6 +81,34 @@ class PrintScriptServiceClient(
                 "PrintScriptService request failed",
                 ex,
             )
+        }
+    }
+
+    fun execute(
+        content: String,
+        version: String,
+        inputs: List<String>,
+    ): ExecutionResponse {
+
+        val request = ExecutionRequest(
+            version = version,
+            content = content,
+            inputs = inputs,
+        )
+
+        return callPrintScriptService {
+
+            client.post()
+                .uri("/api/printscript/execute")
+                .contentType(MediaType.APPLICATION_JSON)
+                .accept(MediaType.APPLICATION_JSON)
+                .body(request)
+                .retrieve()
+                .body(ExecutionResponse::class.java)
+                ?: throw ResponseStatusException(
+                    HttpStatus.BAD_GATEWAY,
+                    "Empty execution response from PrintScriptService"
+                )
         }
     }
 }
