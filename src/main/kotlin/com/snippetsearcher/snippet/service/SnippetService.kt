@@ -16,6 +16,11 @@ import org.springframework.security.oauth2.jwt.Jwt
 import org.springframework.stereotype.Service
 import org.springframework.web.server.ResponseStatusException
 import java.util.UUID
+import com.snippetsearcher.snippet.dto.SnippetContentDto
+import com.snippetsearcher.snippet.dto.paginatedsnippets.PaginatedSnippetsResponse
+import com.snippetsearcher.snippet.dto.paginatedsnippets.SnippetResponse
+import org.springframework.data.domain.PageRequest
+import org.springframework.data.domain.Sort
 
 @Service
 class SnippetService(
@@ -24,6 +29,7 @@ class SnippetService(
     private val authServiceClient: AuthServiceClient,
     private val assetServiceClient: AssetServiceClient,
     private val printScriptServiceClient: PrintScriptServiceClient,
+    private val logService: LogService,
 ) {
 
     private val logger = LoggerFactory.getLogger(
@@ -120,5 +126,225 @@ class SnippetService(
 
         // 9. Return the created identifier
         return savedSnippet.created()
+    }
+
+    fun getSnippet(
+        snippetId: UUID,
+        jwt: Jwt,
+    ): SnippetContentDto {
+
+        // 1. Check resource-level authorization
+        val permission = authServiceClient.getPermission(
+            snippetId,
+            jwt,
+        )
+
+        if (!permission.canRead) {
+            throw ResponseStatusException(
+                HttpStatus.FORBIDDEN,
+                "You do not have permission to read this snippet"
+            )
+        }
+
+        // 2. Retrieve metadata and language
+        val snippet = snippetRepository
+            .findByIdWithLanguage(snippetId)
+            ?: throw ResponseStatusException(
+                HttpStatus.NOT_FOUND,
+                "Snippet not found"
+            )
+
+        // 3. Retrieve source code
+        val content = assetServiceClient.getAsset(snippetId)
+
+        // 4. Retrieve ownership information
+        val ownership = authServiceClient
+            .getAccessibleSnippets(jwt)
+            .firstOrNull { it.snippetId == snippetId }
+            ?: throw ResponseStatusException(
+                HttpStatus.BAD_GATEWAY,
+                "Missing snippet permission information"
+            )
+
+        // 5. Retrieve linting status
+        val lintStatus = logService.getLatestLintStatus(snippetId)
+
+        // 6. Build the response
+        return SnippetContentDto(
+            id = snippet.id,
+            name = snippet.name,
+            description = snippet.description,
+            content = content,
+            language = snippet.language.name,
+            extension = "ps",
+            version = snippet.version,
+            author = ownership.ownerName
+                ?: ownership.ownerEmail
+                ?: ownership.ownerId
+                ?: "Unknown",
+            permission = permission.permission
+                ?: throw ResponseStatusException(
+                    HttpStatus.BAD_GATEWAY,
+                    "Missing permission type"
+                ),
+            compliance = lintStatus.status,
+            createdAt = snippet.createdAt,
+            updatedAt = snippet.updatedAt,
+        )
+    }
+
+    fun listSnippets(
+        jwt: Jwt,
+        page: Int,
+        pageSize: Int,
+        name: String?,
+        language: String?,
+        scope: String,
+        compliance: String,
+        sortBy: String,
+        direction: String,
+    ): PaginatedSnippetsResponse {
+
+        // 1. Validate pagination and filters
+        if (page < 0 || pageSize !in 1..100) {
+            throw ResponseStatusException(
+                HttpStatus.BAD_REQUEST,
+                "Invalid pagination parameters"
+            )
+        }
+
+        if (scope !in setOf("all", "owned", "shared")) {
+            throw ResponseStatusException(
+                HttpStatus.BAD_REQUEST,
+                "Invalid scope"
+            )
+        }
+
+        if (compliance !in setOf(
+                "all", "pending", "valid", "invalid"
+            )
+        ) {
+            throw ResponseStatusException(
+                HttpStatus.BAD_REQUEST,
+                "Invalid compliance filter"
+            )
+        }
+
+        if (sortBy !in setOf(
+                "name", "createdAt", "updatedAt", "language"
+            )
+        ) {
+            throw ResponseStatusException(
+                HttpStatus.BAD_REQUEST,
+                "Invalid sort field"
+            )
+        }
+
+        if (direction !in setOf("asc", "desc")) {
+            throw ResponseStatusException(
+                HttpStatus.BAD_REQUEST,
+                "Invalid sort direction"
+            )
+        }
+
+        // 2. Retrieve accessible snippets
+        val permissions = authServiceClient
+            .getAccessibleSnippets(jwt)
+            .filter {
+                it.permission in setOf("OWNER", "READ", "WRITE")
+            }
+
+        // 3. Filter according to ownership
+        val filteredPermissions = when (scope) {
+            "owned" -> permissions.filter {
+                it.permission == "OWNER"
+            }
+
+            "shared" -> permissions.filter {
+                it.permission == "READ" ||
+                        it.permission == "WRITE"
+            }
+
+            else -> permissions
+        }
+
+        val permissionMap = filteredPermissions
+            .associateBy { it.snippetId }
+
+        // 4. Filter according to lint compliance
+        val snippetIds = logService.getSnippetIdsByCompliance(
+            permissionMap.keys.toList(),
+            compliance,
+        )
+
+        // 5. Return an empty response if nothing is accessible
+        if (snippetIds.isEmpty()) {
+            return PaginatedSnippetsResponse(
+                page = page,
+                pageSize = pageSize,
+                count = 0,
+                snippets = emptyList(),
+            )
+        }
+
+        // 6. Configure sorting
+        val sortProperty = when (sortBy) {
+            "language" -> "language.name"
+            else -> sortBy
+        }
+
+        val sortDirection = if (direction == "asc") {
+            Sort.Direction.ASC
+        } else {
+            Sort.Direction.DESC
+        }
+
+        val sort = Sort.by(sortDirection, sortProperty)
+            .and(Sort.by("id"))
+
+        val pageable = PageRequest.of(
+            page,
+            pageSize,
+            sort,
+        )
+
+        // 7. Query authorized snippet metadata
+        val result = snippetRepository.findFilteredSnippets(
+            snippetIds = snippetIds,
+            name = name?.takeIf { it.isNotBlank() },
+            language = language?.takeIf { it.isNotBlank() },
+            pageable = pageable,
+        )
+
+        // 8. Convert entities into response DTOs
+        val snippets = result.content.map { snippet ->
+
+            val ownership = permissionMap.getValue(snippet.id)
+
+            SnippetResponse(
+                id = snippet.id,
+                name = snippet.name,
+                description = snippet.description,
+                language = snippet.language.name,
+                extension = "ps",
+                version = snippet.version,
+                createdAt = snippet.createdAt.toString(),
+                author = ownership.ownerName
+                    ?: ownership.ownerEmail
+                    ?: ownership.ownerId
+                    ?: "Unknown",
+                compliance = logService
+                    .getLatestLintStatus(snippet.id)
+                    .status,
+            )
+        }
+
+        // 9. Return paginated results
+        return PaginatedSnippetsResponse(
+            page = page,
+            pageSize = pageSize,
+            count = result.totalElements,
+            snippets = snippets,
+        )
     }
 }

@@ -12,6 +12,12 @@ import org.springframework.web.bind.annotation.RequestBody
 import org.springframework.web.bind.annotation.RequestMapping
 import org.springframework.web.bind.annotation.ResponseStatus
 import org.springframework.web.bind.annotation.RestController
+import com.snippetsearcher.snippet.dto.SnippetContentDto
+import com.snippetsearcher.snippet.dto.paginatedsnippets.PaginatedSnippetsResponse
+import org.springframework.web.bind.annotation.GetMapping
+import org.springframework.web.bind.annotation.PathVariable
+import org.springframework.web.bind.annotation.RequestParam
+import java.util.UUID
 
 @RestController
 @RequestMapping("/snippets")
@@ -30,6 +36,62 @@ class SnippetController(
         return snippetService.createSnippet(
             request,
             jwt,
+        )
+    }
+
+    @GetMapping("/{snippetId}")
+    fun getSnippet(
+        @PathVariable snippetId: UUID,
+        @AuthenticationPrincipal jwt: Jwt,
+    ): SnippetContentDto {
+
+        return snippetService.getSnippet(
+            snippetId,
+            jwt,
+        )
+    }
+
+    @GetMapping
+    fun listSnippets(
+
+        @AuthenticationPrincipal jwt: Jwt,
+
+        @RequestParam(defaultValue = "0")
+        page: Int,
+
+        @RequestParam(defaultValue = "10")
+        pageSize: Int,
+
+        @RequestParam(required = false)
+        name: String?,
+
+        @RequestParam(required = false)
+        language: String?,
+
+        @RequestParam(defaultValue = "all")
+        scope: String,
+
+        @RequestParam(defaultValue = "all")
+        compliance: String,
+
+        @RequestParam(defaultValue = "createdAt")
+        sortBy: String,
+
+        @RequestParam(defaultValue = "desc")
+        direction: String,
+
+        ): PaginatedSnippetsResponse {
+
+        return snippetService.listSnippets(
+            jwt = jwt,
+            page = page,
+            pageSize = pageSize,
+            name = name,
+            language = language,
+            scope = scope,
+            compliance = compliance,
+            sortBy = sortBy,
+            direction = direction,
         )
     }
 }

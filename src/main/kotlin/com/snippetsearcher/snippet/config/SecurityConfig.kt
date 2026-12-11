@@ -51,6 +51,12 @@ class SecurityConfig {
                     "/snippets"
                 ).authenticated()
 
+                it.requestMatchers(
+                    HttpMethod.GET,
+                    "/snippets",
+                    "/snippets/*"
+                ).authenticated()
+
                 it.anyRequest().denyAll()
             }
             .oauth2ResourceServer {

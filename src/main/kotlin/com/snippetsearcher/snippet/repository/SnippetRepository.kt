@@ -9,6 +9,7 @@ import org.springframework.data.repository.query.Param
 import java.util.UUID
 
 interface SnippetRepository : JpaRepository<Snippet, UUID> {
+
     fun findByNameContainingIgnoreCase(
         name: String,
         pageable: Pageable,
@@ -17,11 +18,46 @@ interface SnippetRepository : JpaRepository<Snippet, UUID> {
     @Query(
         """
         SELECT s FROM Snippet s
-        WHERE s.id IN :snippetIds
-        AND (:name IS NULL OR :name = '' OR LOWER(s.name) LIKE LOWER(CONCAT('%', CAST(:name AS string), '%')))
-        AND (:language IS NULL OR :language = '' OR LOWER(s.language.name) = LOWER(CAST(:language AS string)))
-        ORDER BY s.createdAt DESC
-    """,
+        JOIN FETCH s.language
+        WHERE s.id = :id
+        """
+    )
+    fun findByIdWithLanguage(
+        @Param("id") id: UUID,
+    ): Snippet?
+
+    @Query(
+        value = """
+            SELECT s FROM Snippet s
+            JOIN FETCH s.language
+            WHERE s.id IN :snippetIds
+            AND (
+                CAST(:name AS string) IS NULL
+                OR LOWER(s.name) LIKE LOWER(
+                    CONCAT('%', CAST(:name AS string), '%')
+                )
+            )
+            AND (
+                CAST(:language AS string) IS NULL
+                OR LOWER(s.language.name) =
+                    LOWER(CAST(:language AS string))
+            )
+        """,
+        countQuery = """
+            SELECT COUNT(s) FROM Snippet s
+            WHERE s.id IN :snippetIds
+            AND (
+                CAST(:name AS string) IS NULL
+                OR LOWER(s.name) LIKE LOWER(
+                    CONCAT('%', CAST(:name AS string), '%')
+                )
+            )
+            AND (
+                CAST(:language AS string) IS NULL
+                OR LOWER(s.language.name) =
+                    LOWER(CAST(:language AS string))
+            )
+        """
     )
     fun findFilteredSnippets(
         @Param("snippetIds") snippetIds: List<UUID>,
