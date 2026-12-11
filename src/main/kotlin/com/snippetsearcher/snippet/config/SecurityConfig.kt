@@ -1,5 +1,6 @@
 package com.snippetsearcher.snippet.config
 
+import jakarta.servlet.DispatcherType
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
 import org.springframework.http.HttpMethod
@@ -26,6 +27,11 @@ class SecurityConfig {
                 )
             }
             .authorizeHttpRequests {
+
+                it.dispatcherTypeMatchers(
+                    DispatcherType.ERROR
+                ).permitAll()
+
                 it.requestMatchers(
                     HttpMethod.GET,
                     "/",
@@ -34,7 +40,10 @@ class SecurityConfig {
 
                 it.requestMatchers(
                     HttpMethod.GET,
-                    "/auth/me"
+                    "/auth/me",
+                    "/auth/validate",
+                    "/auth/permissions",
+                    "/auth/permissions/*"
                 ).authenticated()
 
                 it.anyRequest().denyAll()
