@@ -23,6 +23,7 @@ import java.util.UUID
 class AnalysisEventConsumer(
 
     private val redisTemplate: StringRedisTemplate,
+    private val eventProcessor: AnalysisEventProcessor,
 
     @Value("\${app.redis.streams.analysis}")
     private val streamName: String,
@@ -101,7 +102,7 @@ class AnalysisEventConsumer(
                     ),
                 )
 
-                process(event)
+                eventProcessor.process(event)
 
                 operations.acknowledge(
                     streamName,

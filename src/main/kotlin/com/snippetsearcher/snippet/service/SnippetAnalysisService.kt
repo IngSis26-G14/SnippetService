@@ -20,66 +20,30 @@ import java.util.UUID
 class SnippetAnalysisService(
     private val authServiceClient: AuthServiceClient,
     private val assetServiceClient: AssetServiceClient,
-    private val printScriptServiceClient: PrintScriptServiceClient,
     private val snippetRepository: SnippetRepository,
-    private val configService: AnalysisConfigService,
-    private val persistenceService: AnalysisPersistenceService,
     private val authenticatedUserProvider: AuthenticatedUserProvider,
     private val logService: LogService,
-    private val objectMapper: ObjectMapper,
-) {
+    private val analysisProcessor: AnalysisProcessor,
+){
 
     fun formatSnippet(
         snippetId: UUID,
         jwt: Jwt,
     ): FormatResponse {
 
-        // 1. Verify ownership
         val snippet = requireAccess(
             snippetId,
             jwt,
             ownerRequired = true,
         )
 
-        // 2. Retrieve the owner's rules
-        val userId =
+        val ownerId =
             authenticatedUserProvider.getUserId(jwt)
 
-        val config =
-            configService.getFormatConfig(userId)
-
-        // 3. Retrieve original source code
-        val content =
-            assetServiceClient.getAsset(snippetId)
-
-        // 4. Format source code
-        val result = printScriptServiceClient.format(
-            content = content,
-            version = snippet.version,
-            rules = config.rules,
+        return analysisProcessor.format(
+            snippet,
+            ownerId,
         )
-
-        // 5. Persist successful formatting
-        if (result.success) {
-
-            val formattedCode = result.formattedCode
-                ?: throw ResponseStatusException(
-                    HttpStatus.BAD_GATEWAY,
-                    "Missing formatted source code"
-                )
-
-            persistenceService.saveFormatting(
-                snippetId = snippetId,
-                expectedUpdatedAt = snippet.updatedAt,
-                formattedCode = formattedCode,
-                rulesApplied =
-                    objectMapper.writeValueAsString(
-                        config.rules
-                    ),
-            )
-        }
-
-        return result
     }
 
     fun lintSnippet(
@@ -87,52 +51,19 @@ class SnippetAnalysisService(
         jwt: Jwt,
     ): LintResponse {
 
-        // 1. Verify ownership
         val snippet = requireAccess(
             snippetId,
             jwt,
             ownerRequired = true,
         )
 
-        // 2. Retrieve the owner's rules
-        val userId =
+        val ownerId =
             authenticatedUserProvider.getUserId(jwt)
 
-        val config =
-            configService.getLintConfig(userId)
-
-        // 3. Retrieve original source code
-        val content =
-            assetServiceClient.getAsset(snippetId)
-
-        // 4. Analyze source code
-        val result = printScriptServiceClient.lint(
-            content = content,
-            version = snippet.version,
-            rules = config.rules,
+        return analysisProcessor.lint(
+            snippet,
+            ownerId,
         )
-
-        // 5. Persist completed analysis
-        if (result.success) {
-
-            if (
-                result.compliant !=
-                result.violations.isEmpty()
-            ) {
-                throw ResponseStatusException(
-                    HttpStatus.BAD_GATEWAY,
-                    "Inconsistent linting response"
-                )
-            }
-
-            persistenceService.saveLinting(
-                snippetId = snippetId,
-                expectedUpdatedAt = snippet.updatedAt,
-                violations = result.violations,
-            )
-        }
-
-        return result
     }
 
     fun getLintStatus(
