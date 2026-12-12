@@ -28,7 +28,7 @@ class AnalysisProcessor(
             configService.getFormatConfig(ownerId)
 
         val content =
-            assetServiceClient.getAsset(snippet.id)
+            assetServiceClient.getAsset(snippet.assetKey)
 
         val result = printScriptServiceClient.format(
             content = content,
@@ -46,7 +46,7 @@ class AnalysisProcessor(
 
             persistenceService.saveFormatting(
                 snippetId = snippet.id,
-                expectedUpdatedAt = snippet.updatedAt,
+                expectedRevision = snippet.sourceRevision,
                 formattedCode = formattedCode,
                 rulesApplied =
                     objectMapper.writeValueAsString(
@@ -67,7 +67,7 @@ class AnalysisProcessor(
             configService.getLintConfig(ownerId)
 
         val content =
-            assetServiceClient.getAsset(snippet.id)
+            assetServiceClient.getAsset(snippet.assetKey)
 
         val result = printScriptServiceClient.lint(
             content = content,
@@ -89,7 +89,7 @@ class AnalysisProcessor(
 
             persistenceService.saveLinting(
                 snippetId = snippet.id,
-                expectedUpdatedAt = snippet.updatedAt,
+                expectedRevision = snippet.sourceRevision,
                 violations = result.violations,
             )
         }

@@ -14,12 +14,14 @@ import java.util.UUID
 fun SnippetCreateRequest.toSnippet(
     language: Language,
     codeUrl: String,
+    sourceRevision: UUID,
     snippetId: UUID,
 ): Snippet =
     Snippet(
         id = snippetId,
         name = this.name,
         codeUrl = codeUrl,
+        sourceRevision = sourceRevision,
         language = language,
         description = this.description,
         version = this.version,

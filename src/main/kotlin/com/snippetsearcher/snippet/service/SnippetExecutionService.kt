@@ -48,7 +48,7 @@ class SnippetExecutionService(
 
         // 3. Retrieve stored source code
         val content = assetServiceClient.getAsset(
-            snippetId
+            snippet.assetKey
         )
 
         // 4. Execute the program

@@ -14,22 +14,30 @@ class SnippetPersistenceService(
 ) {
 
     @Transactional
-    fun markUpdated(snippetId: UUID) {
+    fun replaceSource(
+        snippetId: UUID,
+        expectedRevision: UUID,
+        newRevision: UUID,
+        codeUrl: String,
+    ) {
 
         val updatedRows = jdbcTemplate.update(
             """
             UPDATE snippet
-            SET updated_at = ?
-            WHERE id = ?
+            SET updated_at = ?, source_revision = ?, code_url = ?
+            WHERE id = ? AND source_revision = ?
             """.trimIndent(),
             LocalDateTime.now(),
+            newRevision,
+            codeUrl,
             snippetId,
+            expectedRevision,
         )
 
         if (updatedRows != 1) {
             throw ResponseStatusException(
-                HttpStatus.NOT_FOUND,
-                "Snippet not found"
+                HttpStatus.CONFLICT,
+                "Snippet source changed or was deleted"
             )
         }
 
@@ -48,7 +56,14 @@ class SnippetPersistenceService(
     }
 
     @Transactional
-    fun deleteSnippetMetadata(snippetId: UUID) {
+    fun deleteSnippetMetadata(snippetId: UUID, expectedRevision: UUID) {
+        val revisions = jdbcTemplate.queryForList(
+            "SELECT source_revision FROM snippet WHERE id = ? FOR UPDATE",
+            UUID::class.java, snippetId,
+        )
+        if (revisions.singleOrNull() != expectedRevision) {
+            throw ResponseStatusException(HttpStatus.CONFLICT, "Snippet source changed or was deleted")
+        }
 
         // 1. Delete logs associated with the snippet
         // or any of its tests.

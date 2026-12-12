@@ -1,13 +1,161 @@
 package com.snippetsearcher.snippet
 
+import com.snippetsearcher.snippet.client.AssetServiceClient
+import com.snippetsearcher.snippet.client.AuthServiceClient
+import com.snippetsearcher.snippet.client.PrintScriptServiceClient
+import com.snippetsearcher.snippet.dto.SnippetCreateRequest
+import com.snippetsearcher.snippet.dto.SnippetUIUpdateRequest
+import com.snippetsearcher.snippet.dto.snippets.PermissionCheckResponse
+import com.snippetsearcher.snippet.dto.validation.ValidationResponse
+import com.snippetsearcher.snippet.repository.SnippetRepository
+import com.snippetsearcher.snippet.service.AnalysisPersistenceService
+import com.snippetsearcher.snippet.service.LogService
+import com.snippetsearcher.snippet.service.SnippetAnalysisService
+import com.snippetsearcher.snippet.service.SnippetService
+import org.flywaydb.core.Flyway
 import org.junit.jupiter.api.Test
+import org.mockito.Mockito
+import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
+import org.springframework.http.HttpStatus
+import org.springframework.security.oauth2.jwt.Jwt
+import org.springframework.test.context.DynamicPropertyRegistry
+import org.springframework.test.context.DynamicPropertySource
+import org.springframework.test.context.bean.override.mockito.MockitoBean
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean
+import org.springframework.web.server.ResponseStatusException
+import org.testcontainers.junit.jupiter.Container
+import org.testcontainers.junit.jupiter.Testcontainers
+import org.testcontainers.postgresql.PostgreSQLContainer
+import java.sql.DriverManager
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertNotEquals
+import kotlin.test.assertNull
 
-@SpringBootTest
+@Testcontainers
+@SpringBootTest(properties = [
+    "spring.config.import=",
+    "app.redis.consumer.enabled=false",
+    "spring.security.oauth2.resourceserver.jwt.issuer-uri=https://issuer.invalid/",
+    "spring.security.oauth2.resourceserver.jwt.audiences=test",
+    "auth0.claims-namespace=test",
+    "services.asset.base-url=http://localhost.invalid",
+    "services.auth.base-url=http://localhost.invalid",
+    "services.printscript.base-url=http://localhost.invalid",
+    "services.api-key=test-only",
+])
 class SnippetServiceApplicationTests {
+    @Autowired lateinit var snippets: SnippetRepository
+    @Autowired lateinit var downloads: SnippetAnalysisService
+    @Autowired lateinit var service: SnippetService
+    @Autowired lateinit var analysis: AnalysisPersistenceService
+    @Autowired lateinit var logs: LogService
+    @MockitoBean lateinit var auth: AuthServiceClient
+    @MockitoBean lateinit var engine: PrintScriptServiceClient
+    @MockitoSpyBean lateinit var assets: AssetServiceClient
 
-	@Test
-	fun contextLoads() {
-	}
+    private val jwt = Jwt.withTokenValue("test").header("alg", "test").subject("owner").build()
 
+    @Test
+    fun migratedSnippetDownloadsItsLegacyAsset() {
+        val migrated = snippets.findByIdWithLanguage(legacyId)!!
+        assertEquals(legacyId, migrated.sourceRevision)
+        assertEquals("$legacyId.ps", migrated.assetKey)
+        Mockito.doReturn("legacy source").`when`(assets).getAsset("$legacyId.ps")
+        allowOwner(legacyId)
+        assertEquals("legacy source", downloads.downloadSnippet(legacyId, "original", jwt))
+    }
+
+    @Test
+    fun competingUploadsKeepTheirBytesAndOnlyOneRevisionCommits() {
+        val bytes = ConcurrentHashMap<String, String>()
+        val uploads = CyclicBarrier(2)
+        Mockito.doAnswer { invocation ->
+            val key = invocation.getArgument<String>(0)
+            val content = invocation.getArgument<String>(1)
+            assertNull(bytes.putIfAbsent(key, content), "A revision key was reused")
+            if (content != "original") uploads.await(10, TimeUnit.SECONDS)
+            Unit
+        }.`when`(assets).storeAsset(Mockito.anyString(), Mockito.anyString())
+        Mockito.doAnswer { bytes.getValue(it.getArgument<String>(0)) }
+            .`when`(assets).getAsset(Mockito.anyString())
+
+        Mockito.`when`(engine.validate(Mockito.anyString(), Mockito.anyString()))
+            .thenReturn(ValidationResponse(true, emptyList()))
+        val created = service.createSnippet(SnippetCreateRequest("example", null, "original", "PrintScript", "1.1"), jwt)
+        val id = UUID.fromString(created.id)
+        val original = snippets.findByIdWithLanguage(id)!!
+        assertEquals("original", assets.getAsset(original.assetKey))
+        Mockito.verify(auth).registerSnippet(id, jwt)
+        allowOwner(id)
+        analysis.saveFormatting(id, original.sourceRevision, "formatted", "{}")
+        analysis.saveLinting(id, original.sourceRevision, emptyList())
+
+        val results = Executors.newFixedThreadPool(2).use { pool ->
+            listOf("first", "second").map { content ->
+                pool.submit<Pair<String, HttpStatus>> {
+                    try {
+                        service.updateSnippet(id, SnippetUIUpdateRequest(content), jwt)
+                        content to HttpStatus.NO_CONTENT
+                    } catch (ex: ResponseStatusException) {
+                        content to HttpStatus.valueOf(ex.statusCode.value())
+                    }
+                }
+            }.map { it.get(20, TimeUnit.SECONDS) }
+        }
+        val winner = results.single { it.second == HttpStatus.NO_CONTENT }.first
+        assertEquals(1, results.count { it.second == HttpStatus.CONFLICT })
+        val current = snippets.findByIdWithLanguage(id)!!
+        assertNotEquals(original.sourceRevision, current.sourceRevision)
+        assertEquals(winner, downloads.downloadSnippet(id, "original", jwt))
+        assertEquals("original", assets.getAsset(original.assetKey))
+        assertEquals(3, bytes.size)
+
+        val stale = assertFailsWith<ResponseStatusException> {
+            analysis.saveFormatting(id, original.sourceRevision, "late", "{}")
+        }
+        assertEquals(HttpStatus.CONFLICT, stale.statusCode)
+        assertNull(logs.getFormattedVersion(id))
+        assertEquals("pending", logs.getLatestLintStatus(id).status)
+        analysis.saveFormatting(id, current.sourceRevision, "current", "{}")
+        assertEquals("current", logs.getFormattedVersion(id))
+    }
+
+    private fun allowOwner(id: UUID) {
+        Mockito.`when`(auth.getPermission(id, jwt))
+            .thenReturn(PermissionCheckResponse(id, "owner", "OWNER", true, true, true))
+    }
+
+    companion object {
+        private val legacyId = UUID.randomUUID()
+
+        @Container @JvmField
+        val postgres = PostgreSQLContainer("postgres:16.6-alpine")
+
+        @DynamicPropertySource @JvmStatic
+        fun database(registry: DynamicPropertyRegistry) {
+            val url = postgres.jdbcUrl
+            Flyway.configure().dataSource(url, postgres.username, postgres.password)
+                .target("4").load().migrate()
+            DriverManager.getConnection(url, postgres.username, postgres.password).use { connection ->
+                connection.prepareStatement("""
+                    INSERT INTO snippet (id, name, code_url, language_id, version, created_at, updated_at)
+                    SELECT ?, 'legacy', ?, id, '1.0', now(), now() FROM language WHERE name = 'PrintScript'
+                """.trimIndent()).use { statement ->
+                    statement.setObject(1, legacyId)
+                    statement.setString(2, "/v1/asset/snippets/$legacyId.ps")
+                    assertEquals(1, statement.executeUpdate())
+                }
+            }
+            registry.add("spring.datasource.url", postgres::getJdbcUrl)
+            registry.add("spring.datasource.username", postgres::getUsername)
+            registry.add("spring.datasource.password", postgres::getPassword)
+        }
+    }
 }

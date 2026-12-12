@@ -27,13 +27,13 @@ class AssetServiceClient(
 
     private val container = "snippets"
 
-    fun storeAsset(snippetId: UUID, content: String) {
+    fun storeAsset(key: String, content: String) {
         callAssetService {
             client.put()
                 .uri(
                     "/v1/asset/{container}/{key}",
                     container,
-                    assetKey(snippetId)
+                    key
                 )
                 .contentType(
                     MediaType("text", "plain", StandardCharsets.UTF_8)
@@ -44,13 +44,13 @@ class AssetServiceClient(
         }
     }
 
-    fun getAsset(snippetId: UUID): String {
+    fun getAsset(key: String): String {
         return callAssetService {
             val content = client.get()
                 .uri(
                     "/v1/asset/{container}/{key}",
                     container,
-                    assetKey(snippetId)
+                    key
                 )
                 .accept(MediaType.APPLICATION_OCTET_STREAM)
                 .retrieve()
@@ -64,22 +64,22 @@ class AssetServiceClient(
         }
     }
 
-    fun deleteAsset(snippetId: UUID) {
+    fun deleteAsset(key: String) {
         callAssetService {
             client.delete()
                 .uri(
                     "/v1/asset/{container}/{key}",
                     container,
-                    assetKey(snippetId)
+                    key
                 )
                 .retrieve()
                 .toBodilessEntity()
         }
     }
 
-    fun assetKey(snippetId: UUID): String {
-        return "$snippetId.ps"
-    }
+    fun revisionKey(revision: UUID): String = "revision-$revision.ps"
+
+    fun codeUrl(key: String): String = "/v1/asset/$container/$key"
 
     private fun <T> callAssetService(
         action: () -> T,

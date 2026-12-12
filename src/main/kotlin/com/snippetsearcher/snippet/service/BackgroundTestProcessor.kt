@@ -33,7 +33,7 @@ class BackgroundTestProcessor(
         }
 
         val content =
-            assetServiceClient.getAsset(snippet.id)
+            assetServiceClient.getAsset(snippet.assetKey)
 
         tests.forEach { test ->
 

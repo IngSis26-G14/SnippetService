@@ -18,6 +18,7 @@ class Snippet(
     val id: UUID,
     val name: String,
     val codeUrl: String,
+    val sourceRevision: UUID,
     @ManyToOne(fetch = FetchType.LAZY)
     @JoinColumn(name = "language_id", nullable = false)
     val language: Language,
@@ -30,6 +31,9 @@ class Snippet(
     @OneToMany(mappedBy = "snippet", cascade = [CascadeType.REMOVE], orphanRemoval = true)
     val tests: Set<Test> = emptySet(),
 ) {
+    val assetKey: String
+        get() = codeUrl.substringAfterLast('/')
+
     override fun hashCode(): Int = id.hashCode()
 
     override fun equals(other: Any?): Boolean {

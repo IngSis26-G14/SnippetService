@@ -70,41 +70,18 @@ class SnippetService(
         // 4. Generate a unique identifier
         val snippetId = UUID.randomUUID()
 
-        // 5. Build the snippet entity
-        val codeUrl = "/v1/asset/snippets/" +
-                assetServiceClient.assetKey(snippetId)
-
+        val revision = UUID.randomUUID()
+        val key = assetServiceClient.revisionKey(revision)
         val snippet = request.toSnippet(
             language = language,
-            codeUrl = codeUrl,
+            codeUrl = assetServiceClient.codeUrl(key),
+            sourceRevision = revision,
             snippetId = snippetId,
         )
 
-        // 6. Store the source code
-        assetServiceClient.storeAsset(
-            snippetId,
-            request.code,
-        )
-
-        // 7. Persist snippet metadata
-        val savedSnippet = try {
-
-            snippetRepository.saveAndFlush(snippet)
-
-        } catch (ex: Exception) {
-
-            runCatching {
-                assetServiceClient.deleteAsset(snippetId)
-            }.onFailure {
-                logger.error(
-                    "Failed to clean up asset for snippet {}",
-                    snippetId,
-                    it,
-                )
-            }
-
-            throw ex
-        }
+        assetServiceClient.storeAsset(key, request.code)
+        // A commit failure can have an unknown outcome. Retain the uploaded bytes.
+        val savedSnippet = snippetRepository.saveAndFlush(snippet)
 
         // 8. Register ownership
         try {
@@ -157,7 +134,7 @@ class SnippetService(
             )
 
         // 3. Retrieve source code
-        val content = assetServiceClient.getAsset(snippetId)
+        val content = assetServiceClient.getAsset(snippet.assetKey)
 
         // 4. Retrieve ownership information
         val ownership = authServiceClient
@@ -390,40 +367,12 @@ class SnippetService(
             )
         }
 
-        // 4. Retrieve the previous source code
-        val previousContent = assetServiceClient.getAsset(
-            snippetId
+        val revision = UUID.randomUUID()
+        val key = assetServiceClient.revisionKey(revision)
+        assetServiceClient.storeAsset(key, request.content)
+        snippetPersistenceService.replaceSource(
+            snippetId, snippet.sourceRevision, revision, assetServiceClient.codeUrl(key),
         )
-
-        // 5. Overwrite the existing asset
-        assetServiceClient.storeAsset(
-            snippetId,
-            request.content,
-        )
-
-        // 6. Update database metadata
-        try {
-
-            snippetPersistenceService.markUpdated(snippetId)
-
-        } catch (ex: Exception) {
-
-            // Attempt to restore the previous source code
-            runCatching {
-                assetServiceClient.storeAsset(
-                    snippetId,
-                    previousContent,
-                )
-            }.onFailure {
-                logger.error(
-                    "Failed to restore asset for snippet {}",
-                    snippetId,
-                    it,
-                )
-            }
-
-            throw ex
-        }
     }
 
     fun deleteSnippet(
@@ -458,41 +407,9 @@ class SnippetService(
             return
         }
 
-        // 3. Retrieve the current source code
-        val previousContent = assetServiceClient.getAsset(
-            snippetId
-        )
+        // Retain immutable assets for in-flight readers and later reconciliation.
+        snippetPersistenceService.deleteSnippetMetadata(snippetId, snippet.sourceRevision)
 
-        // 4. Delete the source code
-        assetServiceClient.deleteAsset(snippetId)
-
-        // 5. Delete database metadata and related records
-        try {
-
-            snippetPersistenceService.deleteSnippetMetadata(
-                snippetId
-            )
-
-        } catch (ex: Exception) {
-
-            // Attempt to restore the deleted asset
-            runCatching {
-                assetServiceClient.storeAsset(
-                    snippetId,
-                    previousContent,
-                )
-            }.onFailure {
-                logger.error(
-                    "Failed to restore deleted asset for snippet {}",
-                    snippetId,
-                    it,
-                )
-            }
-
-            throw ex
-        }
-
-        // 6. Remove permissions from auth-service
         try {
 
             authServiceClient.unregisterSnippet(

@@ -84,13 +84,13 @@ class SnippetAnalysisService(
         jwt: Jwt,
     ): String {
 
-        requireAccess(snippetId, jwt)
+        val snippet = requireAccess(snippetId, jwt)
 
         return when (variant) {
 
             "original" -> {
 
-                assetServiceClient.getAsset(snippetId)
+                assetServiceClient.getAsset(snippet.assetKey)
             }
 
             "formatted" -> {

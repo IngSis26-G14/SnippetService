@@ -6,9 +6,15 @@ import org.springframework.data.domain.Pageable
 import org.springframework.data.jpa.repository.JpaRepository
 import org.springframework.data.jpa.repository.Query
 import org.springframework.data.repository.query.Param
+import jakarta.persistence.LockModeType
+import org.springframework.data.jpa.repository.Lock
 import java.util.UUID
 
 interface SnippetRepository : JpaRepository<Snippet, UUID> {
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("SELECT s FROM Snippet s WHERE s.id = :id AND s.sourceRevision = :revision")
+    fun lockSourceRevision(@Param("id") id: UUID, @Param("revision") revision: UUID): Snippet?
 
     fun findByNameContainingIgnoreCase(
         name: String,
