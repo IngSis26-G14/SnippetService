@@ -1,6 +1,7 @@
 package com.snippetsearcher.snippet.config
 
 import jakarta.servlet.DispatcherType
+import org.springframework.beans.factory.annotation.Value
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
 import org.springframework.http.HttpMethod
@@ -9,6 +10,9 @@ import org.springframework.security.config.annotation.web.builders.HttpSecurity
 import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity
 import org.springframework.security.config.http.SessionCreationPolicy
 import org.springframework.security.web.SecurityFilterChain
+import org.springframework.web.cors.CorsConfiguration
+import org.springframework.web.cors.CorsConfigurationSource
+import org.springframework.web.cors.UrlBasedCorsConfigurationSource
 
 @Configuration
 @EnableWebSecurity
@@ -21,6 +25,8 @@ class SecurityConfig {
 
         http
             .csrf { it.disable() }
+            // Answers CORS preflights before authentication (otherwise OPTIONS gets 401)
+            .cors { }
             .sessionManagement {
                 it.sessionCreationPolicy(
                     SessionCreationPolicy.STATELESS
@@ -131,6 +137,25 @@ class SecurityConfig {
                     "/snippets/*/lint"
                 ).authenticated()
 
+                // Support for the university UI (printscript-ui)
+                it.requestMatchers(
+                    HttpMethod.GET,
+                    "/file-types",
+                    "/config/format/rules",
+                    "/config/lint/rules"
+                ).authenticated()
+
+                it.requestMatchers(
+                    HttpMethod.PUT,
+                    "/config/format/rules",
+                    "/config/lint/rules"
+                ).authenticated()
+
+                it.requestMatchers(
+                    HttpMethod.POST,
+                    "/format"
+                ).authenticated()
+
                 it.anyRequest().denyAll()
             }
             .oauth2ResourceServer {
@@ -138,5 +163,27 @@ class SecurityConfig {
             }
 
         return http.build()
+    }
+
+    @Bean
+    fun corsConfigurationSource(
+        @Value("\${cors.allowed-origins}") origins: String,
+    ): CorsConfigurationSource {
+
+        val config = CorsConfiguration()
+        config.allowedOrigins = origins.split(",")
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        require(config.allowedOrigins?.none { it == "*" } != false) {
+            "Wildcard CORS origin is not allowed"
+        }
+        config.allowedMethods = listOf("GET", "POST", "PUT", "DELETE", "OPTIONS")
+        config.allowedHeaders = listOf("Authorization", "Content-Type")
+        config.exposedHeaders = listOf("Content-Disposition")
+        config.allowCredentials = false
+
+        return UrlBasedCorsConfigurationSource().apply {
+            registerCorsConfiguration("/**", config)
+        }
     }
 }
