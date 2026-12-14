@@ -3,7 +3,6 @@ package com.snippetsearcher.snippet.service
 import com.snippetsearcher.snippet.dto.log.LintStatus
 import com.snippetsearcher.snippet.dto.log.LogDto
 import com.snippetsearcher.snippet.dto.log.TestExecutionResult
-import com.snippetsearcher.snippet.dto.validation.LintResultDTO
 import com.snippetsearcher.snippet.dto.validation.ValidationError
 import com.snippetsearcher.snippet.models.Data
 import com.snippetsearcher.snippet.models.Log
@@ -15,6 +14,7 @@ import com.snippetsearcher.snippet.repository.TagRepository
 import org.springframework.stereotype.Service
 import java.time.LocalDateTime
 import java.util.UUID
+import org.springframework.transaction.annotation.Isolation
 import org.springframework.transaction.annotation.Transactional
 
 @Service
@@ -51,38 +51,6 @@ class LogService(
             saveData(savedLog, "error_${index}_rule", error.rule)
             error.line?.let { saveData(savedLog, "error_${index}_line", it.toString()) }
             error.column?.let { saveData(savedLog, "error_${index}_column", it.toString()) }
-        }
-
-        return savedLog
-    }
-
-    // Resultado del linting de un snippet
-    fun logLinting(
-        snippet: Snippet,
-        result: LintResultDTO,
-    ): Log {
-        val tag =
-            tagRepository.findByName("lint")
-                ?: throw IllegalStateException("Tag 'lint' not found. Please seed the database.")
-
-        val log =
-            Log(
-                id = UUID.randomUUID(),
-                tag = tag,
-                snippet = snippet,
-                test = null,
-                date = LocalDateTime.now(),
-            )
-
-        val savedLog = logRepository.save(log)
-
-        val status = if (result.errors.isEmpty()) "valid" else "invalid"
-        saveData(savedLog, "status", status)
-
-        result.errors.forEachIndexed { index, error ->
-            saveData(savedLog, "error_${index}_message", error.message)
-            saveData(savedLog, "error_${index}_type", error.type)
-            error.segment?.let { saveData(savedLog, "error_${index}_segment", it.toString()) }
         }
 
         return savedLog
@@ -184,6 +152,7 @@ class LogService(
         return savedLog
     }
 
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     fun getLatestLintStatus(
         snippetId: UUID,
         ownerId: String,
@@ -224,6 +193,7 @@ class LogService(
         )
     }
 
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     fun getFormattedVersion(
         snippetId: UUID,
         ownerId: String,
@@ -327,6 +297,7 @@ class LogService(
         return errors
     }
 
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     fun getSnippetIdsByCompliance(
         ownersBySnippetId: Map<UUID, String>,
         compliance: String,

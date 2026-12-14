@@ -5,6 +5,7 @@ import com.snippetsearcher.snippet.dto.FormatPreviewRequest
 import com.snippetsearcher.snippet.dto.validation.FormatResponse
 import com.snippetsearcher.snippet.security.AuthenticatedUserProvider
 import com.snippetsearcher.snippet.service.AnalysisConfigService
+import com.snippetsearcher.snippet.service.AnalysisRulesValidator
 import jakarta.validation.Valid
 import org.springframework.security.core.annotation.AuthenticationPrincipal
 import org.springframework.security.oauth2.jwt.Jwt
@@ -21,6 +22,7 @@ import org.springframework.web.bind.annotation.RestController
 @RestController
 @RequestMapping("/format")
 class FormatPreviewController(
+    private val validator: AnalysisRulesValidator,
     private val configService: AnalysisConfigService,
     private val printScriptServiceClient: PrintScriptServiceClient,
     private val authenticatedUserProvider: AuthenticatedUserProvider,
@@ -35,7 +37,7 @@ class FormatPreviewController(
         return printScriptServiceClient.format(
             content = request.content,
             version = request.version,
-            rules = configService.getFormatConfig(userId).rules,
+            rules = validator.effectiveFormatRules(request.version, configService.getFormatConfig(userId).rules),
         )
     }
 }

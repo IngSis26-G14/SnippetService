@@ -14,6 +14,7 @@ import tools.jackson.databind.ObjectMapper
 class AnalysisProcessor(
     private val assetServiceClient: AssetServiceClient,
     private val printScriptServiceClient: PrintScriptServiceClient,
+    private val validator: AnalysisRulesValidator,
     private val configService: AnalysisConfigService,
     private val persistenceService: AnalysisPersistenceService,
     private val objectMapper: ObjectMapper,
@@ -26,6 +27,7 @@ class AnalysisProcessor(
 
         val config =
             configService.getFormatSnapshot(ownerId)
+        val effectiveRules = validator.effectiveFormatRules(snippet.version, config.rules)
 
         val sourceRevision = snippet.sourceRevision
 
@@ -35,7 +37,7 @@ class AnalysisProcessor(
         val result = printScriptServiceClient.format(
             content = content,
             version = snippet.version,
-            rules = config.rules,
+            rules = effectiveRules,
         )
 
         if (result.success) {
@@ -51,7 +53,7 @@ class AnalysisProcessor(
                 expectedRevision = sourceRevision,
                 formattedCode = formattedCode,
                 rulesApplied = objectMapper.writeValueAsString(
-                    config.rules
+                    effectiveRules
                 ),
                 configSnapshot = config,
             )
@@ -67,6 +69,7 @@ class AnalysisProcessor(
 
         val config =
             configService.getLintSnapshot(ownerId)
+        val effectiveRules = validator.effectiveLintRules(snippet.version, config.rules)
 
         val sourceRevision = snippet.sourceRevision
 
@@ -76,7 +79,7 @@ class AnalysisProcessor(
         val result = printScriptServiceClient.lint(
             content = content,
             version = snippet.version,
-            rules = config.rules,
+            rules = effectiveRules,
         )
 
         if (result.success) {

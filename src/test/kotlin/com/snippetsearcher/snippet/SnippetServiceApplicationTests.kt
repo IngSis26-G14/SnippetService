@@ -12,6 +12,12 @@ import com.snippetsearcher.snippet.service.AnalysisPersistenceService
 import com.snippetsearcher.snippet.service.LogService
 import com.snippetsearcher.snippet.service.SnippetAnalysisService
 import com.snippetsearcher.snippet.service.SnippetService
+import com.snippetsearcher.snippet.service.AnalysisProcessor
+import com.snippetsearcher.snippet.controller.FormatPreviewController
+import com.snippetsearcher.snippet.dto.FormatPreviewRequest
+import com.snippetsearcher.snippet.dto.validation.FormatResponse
+import com.snippetsearcher.snippet.dto.validation.LintResponse
+import org.springframework.jdbc.core.JdbcTemplate
 import org.flywaydb.core.Flyway
 import org.junit.jupiter.api.Test
 import org.mockito.Mockito
@@ -305,6 +311,66 @@ class SnippetServiceApplicationTests {
                 readerJwt,
             ).status,
         )
+    }
+
+    @Autowired lateinit var jdbc: JdbcTemplate
+
+    @Autowired lateinit var processor: AnalysisProcessor
+    @Autowired lateinit var preview: FormatPreviewController
+
+    @Test
+    fun versionOneProcessingAndPreviewSendOnlyApplicableRules() {
+        val owner = "mixed-versions"
+        val snippet = snippets.findByIdWithLanguage(legacyId)!!
+        val enabled = JsonNodeFactory.instance.booleanNode(true)
+        configs.updateFormatConfig(owner, AnalysisConfigRequest(mapOf("if-brace-same-line" to enabled)))
+        configs.updateLintConfig(owner, AnalysisConfigRequest(mapOf("mandatory-variable-or-literal-in-readInput" to enabled)))
+        val formatted = FormatResponse(true, "formatted", emptyList())
+        val linted = LintResponse(true, true, emptyList(), emptyList())
+        Mockito.doReturn("stored").`when`(assets).getAsset(snippet.assetKey)
+        Mockito.`when`(engine.format("stored", "1.0", emptyMap())).thenReturn(formatted)
+        Mockito.`when`(engine.lint("stored", "1.0", emptyMap())).thenReturn(linted)
+        Mockito.`when`(engine.format("preview", "1.0", emptyMap())).thenReturn(formatted)
+        assertEquals(formatted, processor.format(snippet, owner))
+        assertEquals(linted, processor.lint(snippet, owner))
+        val human = Jwt.withTokenValue("test").header("alg", "test").subject(owner).claim("test/user", true).build()
+        assertEquals(formatted, preview.formatContent(FormatPreviewRequest("preview", "1.0"), human))
+        assertEquals("{}", jdbc.queryForObject("""
+            SELECT d.data FROM data d JOIN log l ON l.id=d.log_id
+            WHERE l.config_owner_id=? AND d.name='rules_applied'
+        """.trimIndent(), String::class.java, owner))
+    }
+
+    @Test
+    fun concurrentInitializationAndUpdates() {
+        val user = UUID.randomUUID().toString()
+        for ((table, snapshot) in listOf("format_config" to configs::getFormatSnapshot,
+                                         "lint_config" to configs::getLintSnapshot)) {
+            val initialized = race { snapshot(user) }
+            assertEquals(initialized.first(), initialized.last())
+            assertEquals(emptyMap(), initialized.first().rules)
+            assertEquals(1, jdbc.queryForObject("SELECT count(*) FROM $table WHERE user_id=?", Int::class.java, user))
+        }
+        val before = configs.getFormatSnapshot(user)
+        val requests = listOf(true, false).map {
+            AnalysisConfigRequest(mapOf("enforce-spacing-around-equals" to JsonNodeFactory.instance.booleanNode(it)))
+        }
+        race { index -> configs.updateFormatConfig(user, requests[index]) }
+        val committed = configs.getFormatSnapshot(user)
+        assertNotEquals(before.revision, committed.revision)
+        assertEquals(true, requests.any { it.rules == committed.rules })
+        configs.updateFormatConfig(user, AnalysisConfigRequest(committed.rules))
+        assertEquals(committed, configs.getFormatSnapshot(user))
+    }
+
+    private fun <T> race(action: (Int) -> T): List<T> {
+        val start = CyclicBarrier(2)
+        return Executors.newFixedThreadPool(2).use { pool ->
+            (0..1).map { index -> pool.submit<T> {
+                start.await(5, TimeUnit.SECONDS)
+                action(index)
+            } }.map { it.get(10, TimeUnit.SECONDS) }
+        }
     }
 
     private fun allowOwner(id: UUID) {
