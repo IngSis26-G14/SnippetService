@@ -5,11 +5,15 @@ import com.snippetsearcher.snippet.models.FormatConfig
 import com.snippetsearcher.snippet.models.LintConfig
 import com.snippetsearcher.snippet.repository.FormatConfigRepository
 import com.snippetsearcher.snippet.repository.LintConfigRepository
+import org.springframework.http.HttpStatus
 import org.springframework.stereotype.Service
+import org.springframework.transaction.annotation.Propagation
 import org.springframework.transaction.annotation.Transactional
+import org.springframework.web.server.ResponseStatusException
 import tools.jackson.core.type.TypeReference
 import tools.jackson.databind.JsonNode
 import tools.jackson.databind.ObjectMapper
+import java.util.UUID
 
 @Service
 class AnalysisConfigService(
@@ -18,6 +22,8 @@ class AnalysisConfigService(
     private val objectMapper: ObjectMapper,
     private val rulesValidator: AnalysisRulesValidator,
 ) {
+
+    // Existing HTTP operations
 
     @Transactional(readOnly = true)
     fun getFormatConfig(
@@ -28,7 +34,7 @@ class AnalysisConfigService(
             formatConfigRepository.findByUserId(userId)
 
         return AnalysisConfigRequest(
-            rules = deserialize(config?.config)
+            rules = deserialize(config?.config),
         )
     }
 
@@ -41,7 +47,7 @@ class AnalysisConfigService(
             lintConfigRepository.findByUserId(userId)
 
         return AnalysisConfigRequest(
-            rules = deserialize(config?.config)
+            rules = deserialize(config?.config),
         )
     }
 
@@ -53,25 +59,14 @@ class AnalysisConfigService(
 
         rulesValidator.validateFormat(request.rules)
 
-        val json = objectMapper.writeValueAsString(
-            request.rules
-        )
+        val config = lockFormatConfig(userId)
 
-        val existing =
-            formatConfigRepository.findByUserId(userId)
+        if (deserialize(config.config) != request.rules) {
 
-        if (existing == null) {
+            config.config =
+                objectMapper.writeValueAsString(request.rules)
 
-            formatConfigRepository.save(
-                FormatConfig(
-                    userId = userId,
-                    config = json,
-                )
-            )
-
-        } else {
-
-            existing.config = json
+            config.revision = UUID.randomUUID()
         }
 
         return request
@@ -85,29 +80,115 @@ class AnalysisConfigService(
 
         rulesValidator.validateLint(request.rules)
 
-        val json = objectMapper.writeValueAsString(
-            request.rules
-        )
+        val config = lockLintConfig(userId)
 
-        val existing =
-            lintConfigRepository.findByUserId(userId)
+        if (deserialize(config.config) != request.rules) {
 
-        if (existing == null) {
+            config.config =
+                objectMapper.writeValueAsString(request.rules)
 
-            lintConfigRepository.save(
-                LintConfig(
-                    userId = userId,
-                    config = json,
-                )
-            )
-
-        } else {
-
-            existing.config = json
+            config.revision = UUID.randomUUID()
         }
 
         return request
     }
+
+    // Configuration snapshots
+
+    @Transactional
+    fun getFormatSnapshot(
+        ownerId: String,
+    ): AnalysisConfigSnapshot {
+
+        val config = lockFormatConfig(ownerId)
+
+        return AnalysisConfigSnapshot(
+            ownerId = ownerId,
+            kind = AnalysisConfigKind.FORMAT,
+            revision = config.revision,
+            rules = deserialize(config.config),
+        )
+    }
+
+    @Transactional
+    fun getLintSnapshot(
+        ownerId: String,
+    ): AnalysisConfigSnapshot {
+
+        val config = lockLintConfig(ownerId)
+
+        return AnalysisConfigSnapshot(
+            ownerId = ownerId,
+            kind = AnalysisConfigKind.LINT,
+            revision = config.revision,
+            rules = deserialize(config.config),
+        )
+    }
+
+    // Final revision verification
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    fun requireCurrent(
+        snapshot: AnalysisConfigSnapshot,
+    ) {
+
+        val currentRevision = when (snapshot.kind) {
+
+            AnalysisConfigKind.FORMAT ->
+                formatConfigRepository
+                    .findLockedByUserId(snapshot.ownerId)
+                    ?.revision
+
+            AnalysisConfigKind.LINT ->
+                lintConfigRepository
+                    .findLockedByUserId(snapshot.ownerId)
+                    ?.revision
+        }
+
+        if (currentRevision != snapshot.revision) {
+
+            throw ResponseStatusException(
+                HttpStatus.CONFLICT,
+                "Analysis configuration changed during processing",
+            )
+        }
+    }
+
+    // Concurrent-safe configuration initialization
+
+    private fun lockFormatConfig(
+        userId: String,
+    ): FormatConfig {
+
+        formatConfigRepository.insertDefaultIfAbsent(
+            id = UUID.randomUUID(),
+            userId = userId,
+        )
+
+        return checkNotNull(
+            formatConfigRepository.findLockedByUserId(userId)
+        ) {
+            "Format configuration could not be initialized"
+        }
+    }
+
+    private fun lockLintConfig(
+        userId: String,
+    ): LintConfig {
+
+        lintConfigRepository.insertDefaultIfAbsent(
+            id = UUID.randomUUID(),
+            userId = userId,
+        )
+
+        return checkNotNull(
+            lintConfigRepository.findLockedByUserId(userId)
+        ) {
+            "Lint configuration could not be initialized"
+        }
+    }
+
+    // JSON deserialization
 
     private fun deserialize(
         config: String?,
@@ -119,9 +200,7 @@ class AnalysisConfigService(
 
         return objectMapper.readValue(
             config,
-            object : TypeReference<
-                    Map<String, JsonNode>
-                    >() {}
+            object : TypeReference<Map<String, JsonNode>>() {},
         )
     }
 }

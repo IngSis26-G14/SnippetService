@@ -11,8 +11,13 @@ import java.util.UUID
 data class LintConfig(
     @Id
     val id: UUID = UUID.randomUUID(),
+
     @Column(nullable = false)
     val userId: String,
+
     @Column(nullable = false, columnDefinition = "TEXT")
-    var config: String
+    var config: String,
+
+    @Column(nullable = false)
+    var revision: UUID = UUID.randomUUID(),
 )
