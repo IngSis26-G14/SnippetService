@@ -1,7 +1,6 @@
 package com.snippetsearcher.snippet.messaging
 
 import com.snippetsearcher.snippet.events.AnalysisEvent
-import com.snippetsearcher.snippet.events.AnalysisEventType
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty
@@ -12,7 +11,6 @@ import org.springframework.data.redis.connection.stream.StreamReadOptions
 import org.springframework.data.redis.core.StringRedisTemplate
 import org.springframework.scheduling.annotation.Scheduled
 import org.springframework.stereotype.Component
-import java.time.Instant
 import java.util.UUID
 
 @Component
@@ -81,26 +79,7 @@ class AnalysisEventConsumer(
 
                 val fields = record.value
 
-                val event = AnalysisEvent(
-
-                    eventId = UUID.fromString(
-                        fields.getValue("eventId")
-                    ),
-
-                    type = AnalysisEventType.valueOf(
-                        fields.getValue("type")
-                    ),
-
-                    snippetId = UUID.fromString(
-                        fields.getValue("snippetId")
-                    ),
-
-                    userId = fields.getValue("userId"),
-
-                    createdAt = Instant.parse(
-                        fields.getValue("createdAt")
-                    ),
-                )
+                val event = AnalysisEvent.fromFields(fields)
 
                 eventProcessor.process(event)
 
