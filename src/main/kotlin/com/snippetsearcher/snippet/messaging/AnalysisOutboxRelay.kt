@@ -16,23 +16,29 @@ class AnalysisOutboxRelay(
 ) {
     private val logger = LoggerFactory.getLogger(javaClass)
 
+    init {
+        require(claimLeaseMillis in 10_000..3_600_000) {
+            "Outbox claim lease must be at least 10 seconds and at most 1 hour"
+        }
+    }
+
     @Scheduled(fixedDelayString = "\${app.outbox.interval-ms:5000}")
     fun relay() {
-        outbox.claim(batchSize.coerceIn(1, 100), claimLeaseMillis.coerceIn(1, 3_600_000))
-            .forEach { claim ->
+        repeat(batchSize.coerceIn(1, 100)) {
+            val claim = outbox.claim(1, claimLeaseMillis).singleOrNull() ?: return
+            try {
+                publisher.publish(claim.event)
+                if (!outbox.markPublished(claim)) {
+                    logger.warn("Outbox claim expired before publication was finalized: {}", claim.event.eventId)
+                }
+            } catch (failure: Exception) {
+                logger.warn("Outbox publication failed for {}", claim.event.eventId)
                 try {
-                    publisher.publish(claim.event)
-                    if (!outbox.markPublished(claim)) {
-                        logger.warn("Outbox claim expired before publication was finalized: {}", claim.event.eventId)
-                    }
-                } catch (failure: Exception) {
-                    logger.warn("Outbox publication failed for {}", claim.event.eventId)
-                    try {
-                        outbox.fail(claim, failure)
-                    } catch (recordingFailure: Exception) {
-                        logger.warn("Could not record outbox retry for {}", claim.event.eventId, recordingFailure)
-                    }
+                    outbox.fail(claim, failure)
+                } catch (recordingFailure: Exception) {
+                    logger.warn("Could not record outbox retry for {}", claim.event.eventId, recordingFailure)
                 }
             }
+        }
     }
 }

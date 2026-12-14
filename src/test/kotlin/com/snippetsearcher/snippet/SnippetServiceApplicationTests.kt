@@ -677,6 +677,13 @@ class SnippetServiceApplicationTests {
         "SELECT state FROM analysis_outbox WHERE event_id=?", String::class.java, id,
     )!!
 
+    private fun orderedOutboxEvents(count: Int): List<AnalysisEvent> {
+        val base = java.time.Instant.parse("2026-01-01T00:00:00Z")
+        return (0 until count).map { index ->
+            outboxEvent().copy(createdAt = base.plusSeconds(index.toLong()))
+        }
+    }
+
     @Test
     fun outboxEnqueueJoinsBusinessTransactionAndRollsBackWithIt() {
         val id = create("outbox business mutation")
@@ -745,6 +752,77 @@ class SnippetServiceApplicationTests {
         assertEquals(event, AnalysisEvent.fromFields(sent.single().toFields()))
         relay.relay()
         assertEquals(1, sent.size)
+    }
+
+    @Test
+    fun relayClaimsOnlyTheEventItIsAboutToPublish() {
+        val events = orderedOutboxEvents(3)
+        TransactionTemplate(transactionManager).execute { events.forEach(outbox::enqueue) }
+        val published = mutableListOf<UUID>()
+        Mockito.doAnswer { call ->
+            val id = call.getArgument<AnalysisEvent>(0).eventId
+            published.add(id)
+            assertEquals("CLAIMED", outboxState(id))
+            assertEquals(1, jdbc.queryForObject(
+                "SELECT count(*) FROM analysis_outbox WHERE state='CLAIMED'", Int::class.java,
+            ))
+            if (id == events[0].eventId) {
+                assertEquals("PENDING", outboxState(events[1].eventId))
+                assertEquals("PENDING", outboxState(events[2].eventId))
+            }
+            if (id == events[1].eventId) {
+                assertEquals("PUBLISHED", outboxState(events[0].eventId))
+                assertEquals("PENDING", outboxState(events[2].eventId))
+            }
+            RecordId.of("1-0")
+        }.`when`(publisher).publish(Mockito.any(AnalysisEvent::class.java) ?: events[0])
+        AnalysisOutboxRelay(outbox, publisher, 3, 30_000).relay()
+        assertEquals(events.map { it.eventId }, published)
+        assertEquals(events.map { "PUBLISHED" }, events.map { outboxState(it.eventId) })
+    }
+
+    @Test
+    fun laterEventReceivesFreshLeaseAfterEarlierClaimIsLost() {
+        val events = orderedOutboxEvents(2)
+        TransactionTemplate(transactionManager).execute { events.forEach(outbox::enqueue) }
+        Mockito.doAnswer { call ->
+            val id = call.getArgument<AnalysisEvent>(0).eventId
+            if (id == events[0].eventId) {
+                // Model a slow, failed publication whose claim has already expired.
+                jdbc.update("""
+                    UPDATE analysis_outbox SET state='PENDING',claim_token=NULL,
+                        claim_expires_at=NULL,next_attempt_at=now()+interval '1 hour'
+                    WHERE event_id=?
+                """.trimIndent(), id)
+                throw IllegalStateException("publication response lost")
+            }
+            assertEquals("CLAIMED", outboxState(id))
+            assertEquals(true, jdbc.queryForObject("""
+                SELECT claim_expires_at > now() + interval '20 seconds'
+                FROM analysis_outbox WHERE event_id=?
+            """.trimIndent(), Boolean::class.java, id))
+            RecordId.of("1-0")
+        }.`when`(publisher).publish(Mockito.any(AnalysisEvent::class.java) ?: events[0])
+        AnalysisOutboxRelay(outbox, publisher, 2, 30_000).relay()
+        assertEquals("PENDING", outboxState(events[0].eventId))
+        assertEquals("PUBLISHED", outboxState(events[1].eventId))
+    }
+
+    @Test
+    fun relayHonorsConfiguredMaximumAndRequiresAdequateLease() {
+        val events = orderedOutboxEvents(3)
+        TransactionTemplate(transactionManager).execute { events.forEach(outbox::enqueue) }
+        Mockito.doReturn(RecordId.of("1-0")).`when`(publisher)
+            .publish(Mockito.any(AnalysisEvent::class.java) ?: events[0])
+        assertFailsWith<IllegalArgumentException> { AnalysisOutboxRelay(outbox, publisher, 2, 5_000) }
+        val relay = AnalysisOutboxRelay(outbox, publisher, 2, 30_000)
+        relay.relay()
+        assertEquals("PUBLISHED", outboxState(events[0].eventId))
+        assertEquals("PUBLISHED", outboxState(events[1].eventId))
+        assertEquals("PENDING", outboxState(events[2].eventId))
+        Mockito.verify(publisher, Mockito.times(2)).publish(Mockito.any(AnalysisEvent::class.java) ?: events[0])
+        relay.relay()
+        assertEquals("PUBLISHED", outboxState(events[2].eventId))
     }
 
     @Test

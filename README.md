@@ -79,8 +79,9 @@ business mutation can insert its event in the same transaction; rollback removes
 Enqueue does not contact Redis. No automatic snippet or configuration event producers are
 connected in V8, so deploying the relay alone creates no automatic analysis jobs.
 
-The relay claims a bounded batch using `FOR UPDATE SKIP LOCKED`, commits those claims,
-then publishes to the existing Redis Stream. It marks a row PUBLISHED only after Redis
+The relay attempts at most one configured batch per invocation. It claims one event using
+`FOR UPDATE SKIP LOCKED`, commits the claim, then publishes it to the existing Redis Stream
+before claiming the next event. It marks a row PUBLISHED only after Redis
 returns a record ID. Failed publication returns a row to PENDING with capped exponential
 backoff. An expired claim is eligible again; a claim token prevents an old worker from
 finalizing a newer claim. Claims and publication use separate short database transactions.
@@ -96,6 +97,9 @@ implemented.
 
 Relay settings: `OUTBOX_RELAY_ENABLED` (default `true`), `OUTBOX_BATCH_SIZE` (default 25,
 clamped to 1..100), `OUTBOX_INTERVAL_MS` (default 5000), and `OUTBOX_CLAIM_LEASE_MS`
-(default 30000, clamped to 1..3600000). Disable the relay while staging the migration if
-needed. Redis Stream and group settings remain `app.redis.streams.analysis` and
+(default 30000; valid range 10000..3600000). The lease must exceed the Redis command
+timeout plus the expected local publication-finalization time with a safety margin. With
+the default 5-second Redis timeout, use at least 10 seconds; increase the lease if the
+Redis timeout is raised. Disable the relay while staging the migration if needed.
+Redis Stream and group settings remain `app.redis.streams.analysis` and
 `app.redis.groups.analysis`.
