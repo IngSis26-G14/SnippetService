@@ -11,6 +11,7 @@ import java.util.UUID
 @Service
 class SnippetPersistenceService(
     private val jdbcTemplate: JdbcTemplate,
+    private val lifecycle: OwnershipLifecycle,
 ) {
 
     @Transactional
@@ -21,6 +22,7 @@ class SnippetPersistenceService(
         codeUrl: String,
     ) {
 
+        lifecycle.lockActive(snippetId)
         val updatedRows = jdbcTemplate.update(
             """
             UPDATE snippet
@@ -57,6 +59,7 @@ class SnippetPersistenceService(
 
     @Transactional
     fun deleteSnippetMetadata(snippetId: UUID, expectedRevision: UUID) {
+        val owner = lifecycle.lockActive(snippetId)
         val revisions = jdbcTemplate.queryForList(
             "SELECT source_revision FROM snippet WHERE id = ? FOR UPDATE",
             UUID::class.java, snippetId,
@@ -64,6 +67,12 @@ class SnippetPersistenceService(
         if (revisions.singleOrNull() != expectedRevision) {
             throw ResponseStatusException(HttpStatus.CONFLICT, "Snippet source changed or was deleted")
         }
+
+        val changed = jdbcTemplate.update("""
+            UPDATE snippet_ownership_lifecycle SET state='PENDING_DELETION', updated_at=now()
+            WHERE snippet_id=? AND owner_id=? AND state='ACTIVE'
+        """.trimIndent(), snippetId, owner)
+        if (changed != 1) throw ResponseStatusException(HttpStatus.CONFLICT, "Ownership changed")
 
         // 1. Delete logs associated with the snippet
         // or any of its tests.

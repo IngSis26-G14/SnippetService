@@ -112,44 +112,42 @@ class AuthServiceClient(
         }
     }
 
-    fun registerSnippet(
-        snippetId: UUID,
-        jwt: Jwt,
-    ) {
-        val ownerId = authenticatedUserProvider.getUserId(jwt)
+    data class OwnerResponse(val snippetId: UUID, val ownerId: String)
 
-        callAuthService(internal = true) {
-            client.post()
-                .uri("/internal/permissions/register")
-                .header("X-API-Key", serviceApiKey)
-                .body(
-                    RegisterSnippetRequest(
-                        snippetId = snippetId,
-                        ownerId = ownerId,
-                    )
-                )
-                .retrieve()
-                .toBodilessEntity()
+    fun getSnippetOwner(snippetId: UUID): String? {
+        return try {
+            val response = callAuthService(internal = true) {
+                client.get().uri("/internal/permissions/{snippetId}/owner", snippetId)
+                    .header("X-API-Key", serviceApiKey).retrieve().body(OwnerResponse::class.java)
+                    ?: emptyResponse()
+            }
+            if (response.snippetId != snippetId || response.ownerId.isBlank()) {
+                throw ResponseStatusException(HttpStatus.BAD_GATEWAY, "Invalid owner response")
+            }
+            response.ownerId
+        } catch (ex: ResponseStatusException) {
+            if (ex.statusCode == HttpStatus.NOT_FOUND) null else throw ex
         }
     }
 
-    fun unregisterSnippet(
-        snippetId: UUID,
-        jwt: Jwt,
-    ) {
-        val requesterId = authenticatedUserProvider.getUserId(jwt)
-
+    fun registerSnippet(snippetId: UUID, ownerId: String) {
+        require(ownerId.isNotBlank())
         callAuthService(internal = true) {
-            client.delete()
-                .uri { builder ->
-                    builder
-                        .path("/internal/permissions/{snippetId}")
-                        .queryParam("requesterId", "{requesterId}")
-                        .build(snippetId, requesterId)
-                }
+            client.post().uri("/internal/permissions/register")
                 .header("X-API-Key", serviceApiKey)
-                .retrieve()
-                .toBodilessEntity()
+                .body(RegisterSnippetRequest(snippetId, ownerId))
+                .retrieve().toBodilessEntity()
+        }
+    }
+
+    fun unregisterSnippet(snippetId: UUID, requesterId: String) {
+        require(requesterId.isNotBlank())
+        callAuthService(internal = true) {
+            client.delete().uri { builder ->
+                builder.path("/internal/permissions/{snippetId}")
+                    .queryParam("requesterId", "{requesterId}")
+                    .build(snippetId, requesterId)
+            }.header("X-API-Key", serviceApiKey).retrieve().toBodilessEntity()
         }
     }
 

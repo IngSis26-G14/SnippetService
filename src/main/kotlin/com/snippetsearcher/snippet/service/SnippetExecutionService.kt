@@ -16,6 +16,7 @@ class SnippetExecutionService(
     private val authServiceClient: AuthServiceClient,
     private val snippetRepository: SnippetRepository,
     private val assetServiceClient: AssetServiceClient,
+    private val lifecycle: com.snippetsearcher.snippet.service.OwnershipLifecycle,
     private val printScriptServiceClient: PrintScriptServiceClient,
 ) {
 
@@ -26,6 +27,7 @@ class SnippetExecutionService(
     ): ExecutionResponse {
 
         // 1. Verify READ permission
+        lifecycle.requireActive(snippetId)
         val permission = authServiceClient.getPermission(
             snippetId,
             jwt,

@@ -11,6 +11,7 @@ import java.util.UUID
 @Service
 class AnalysisPersistenceService(
     private val snippetRepository: SnippetRepository,
+    private val lifecycle: OwnershipLifecycle,
     private val logService: LogService,
     private val configService: AnalysisConfigService,
 ) {
@@ -34,6 +35,7 @@ class AnalysisPersistenceService(
         configService.requireCurrent(configSnapshot)
 
         // 2. Lock and verify source revision
+        lifecycle.lockActive(snippetId)
         val snippet = snippetRepository.lockSourceRevision(
             snippetId,
             expectedRevision,
@@ -69,6 +71,7 @@ class AnalysisPersistenceService(
         configService.requireCurrent(configSnapshot)
 
         // 2. Lock and verify source revision
+        lifecycle.lockActive(snippetId)
         val snippet = snippetRepository.lockSourceRevision(
             snippetId,
             expectedRevision,

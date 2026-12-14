@@ -32,6 +32,8 @@ class SnippetService(
     private val printScriptServiceClient: PrintScriptServiceClient,
     private val logService: LogService,
     private val snippetPersistenceService: SnippetPersistenceService,
+    private val lifecycle: OwnershipLifecycle,
+    private val userProvider: com.snippetsearcher.snippet.security.AuthenticatedUserProvider,
 ) {
 
     private val logger = LoggerFactory.getLogger(
@@ -44,6 +46,7 @@ class SnippetService(
     ): Created {
 
         // 1. Validate and provision the authenticated user
+        val ownerId = userProvider.getUserId(jwt)
         authServiceClient.validateUser(jwt)
 
         // 2. Retrieve the supported language
@@ -81,30 +84,15 @@ class SnippetService(
 
         assetServiceClient.storeAsset(key, request.code)
         // A commit failure can have an unknown outcome. Retain the uploaded bytes.
-        val savedSnippet = snippetRepository.saveAndFlush(snippet)
-
-        // 8. Register ownership
+        lifecycle.create(snippet, ownerId)
         try {
-
-            authServiceClient.registerSnippet(
-                snippetId,
-                jwt,
-            )
-
-        } catch (ex: Exception) {
-
-            logger.error(
-                "Ownership registration failed for snippet {}. " +
-                        "Reconciliation may be required.",
-                snippetId,
-                ex,
-            )
-
-            throw ex
+            authServiceClient.registerSnippet(snippetId, ownerId)
+            if (lifecycle.activate(snippetId, ownerId)) return Created(snippetId.toString())
+        } catch (exception: Exception) {
+            logger.warn("Ownership registration pending for {}", snippetId)
+            lifecycle.fail(lifecycle.get(snippetId)!!, exception)
         }
-
-        // 9. Return the created identifier
-        return savedSnippet.created()
+        throw PendingCreation(snippetId)
     }
 
     fun getSnippet(
@@ -113,6 +101,7 @@ class SnippetService(
     ): SnippetContentDto {
 
         // 1. Check resource-level authorization
+        val localOwner = lifecycle.requireActive(snippetId)
         val permission = authServiceClient.getPermission(
             snippetId,
             jwt,
@@ -144,6 +133,9 @@ class SnippetService(
                 HttpStatus.BAD_GATEWAY,
                 "Missing snippet permission information"
             )
+        if (ownership.requireOwnerId() != localOwner) {
+            throw ResponseStatusException(HttpStatus.BAD_GATEWAY, "Ownership mismatch")
+        }
 
         // 5. Retrieve linting status
         val lintStatus = logService.getLatestLintStatus(
@@ -233,7 +225,10 @@ class SnippetService(
         val permissions = authServiceClient
             .getAccessibleSnippets(jwt)
             .filter {
-                it.permission in setOf("OWNER", "READ", "WRITE")
+                it.permission in setOf("OWNER", "READ", "WRITE") &&
+                    lifecycle.get(it.snippetId)?.let { local ->
+                        local.state == "ACTIVE" && local.owner == it.requireOwnerId()
+                    } == true
             }
 
         // 3. Filter according to ownership
@@ -345,6 +340,7 @@ class SnippetService(
     ) {
 
         // 1. Verify write permission
+        lifecycle.requireActive(snippetId)
         val permission = authServiceClient.getPermission(
             snippetId,
             jwt,
@@ -386,57 +382,36 @@ class SnippetService(
         )
     }
 
-    fun deleteSnippet(
-        snippetId: UUID,
-        jwt: Jwt,
-    ) {
+    fun lifecycleStatus(id: UUID, jwt: Jwt): String {
+        val owner = userProvider.getUserId(jwt)
+        val record = lifecycle.get(id) ?: throw ResponseStatusException(HttpStatus.NOT_FOUND)
+        if (record.owner != owner) throw ResponseStatusException(HttpStatus.NOT_FOUND)
+        return record.state
+    }
 
-        // 1. Verify ownership
-        val permission = authServiceClient.getPermission(
-            snippetId,
-            jwt,
-        )
-
-        if (!permission.isOwner) {
-            throw ResponseStatusException(
-                HttpStatus.FORBIDDEN,
-                "Only the owner can delete this snippet"
-            )
+    fun deleteSnippet(snippetId: UUID, jwt: Jwt) {
+        val requester = userProvider.getUserId(jwt)
+        val record = lifecycle.get(snippetId) ?: throw ResponseStatusException(HttpStatus.NOT_FOUND)
+        if (record.owner != requester) throw ResponseStatusException(HttpStatus.FORBIDDEN)
+        when (record.state) {
+            "PENDING_REGISTRATION", "UNRESOLVED" -> throw ResponseStatusException(HttpStatus.CONFLICT, "Ownership pending")
+            "ACTIVE" -> {
+                val permission = authServiceClient.getPermission(snippetId, jwt)
+                if (!permission.isOwner) throw ResponseStatusException(HttpStatus.FORBIDDEN)
+                val snippet = snippetRepository.findByIdWithLanguage(snippetId)
+                    ?: throw ResponseStatusException(HttpStatus.NOT_FOUND)
+                snippetPersistenceService.deleteSnippetMetadata(snippetId, snippet.sourceRevision)
+            }
+            "DELETED" -> return
+            "PENDING_DELETION" -> Unit
         }
-
-        // 2. Check that the snippet exists
-        val snippet = snippetRepository
-            .findByIdWithLanguage(snippetId)
-
-        // Allows cleanup of remaining permissions if
-        // metadata was deleted during an earlier attempt.
-        if (snippet == null) {
-            authServiceClient.unregisterSnippet(
-                snippetId,
-                jwt,
-            )
-            return
-        }
-
-        // Retain immutable assets for in-flight readers and later reconciliation.
-        snippetPersistenceService.deleteSnippetMetadata(snippetId, snippet.sourceRevision)
-
         try {
-
-            authServiceClient.unregisterSnippet(
-                snippetId,
-                jwt,
-            )
-
-        } catch (ex: Exception) {
-
-            logger.error(
-                "Failed to unregister permissions for snippet {}",
-                snippetId,
-                ex,
-            )
-
-            throw ex
+            authServiceClient.unregisterSnippet(snippetId, requester)
+            lifecycle.deleted(snippetId, requester)
+        } catch (exception: Exception) {
+            logger.warn("Permission cleanup pending for {}", snippetId)
+            lifecycle.get(snippetId)?.let { lifecycle.fail(it, exception) }
         }
     }
 }
+class PendingCreation(val snippetId: UUID) : RuntimeException("Ownership registration pending")

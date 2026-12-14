@@ -23,6 +23,7 @@ class SnippetAnalysisService(
     private val snippetRepository: SnippetRepository,
     private val authenticatedUserProvider: AuthenticatedUserProvider,
     private val logService: LogService,
+    private val lifecycle: com.snippetsearcher.snippet.service.OwnershipLifecycle,
     private val analysisProcessor: AnalysisProcessor,
 ){
 
@@ -138,6 +139,7 @@ class SnippetAnalysisService(
         ownerRequired: Boolean = false,
     ): Snippet {
 
+        lifecycle.requireActive(snippetId)
         val permission =
             authServiceClient.getPermission(
                 snippetId,
@@ -179,6 +181,10 @@ class SnippetAnalysisService(
             "Missing snippet permission information",
         )
 
-        return ownership.requireOwnerId()
+        val owner = ownership.requireOwnerId()
+        if (owner != lifecycle.requireActive(snippetId)) {
+            throw ResponseStatusException(HttpStatus.BAD_GATEWAY, "Ownership mismatch")
+        }
+        return owner
     }
 }

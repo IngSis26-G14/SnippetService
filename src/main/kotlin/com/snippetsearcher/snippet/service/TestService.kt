@@ -17,6 +17,7 @@ class TestService(
     private val authServiceClient: AuthServiceClient,
     private val snippetRepository: SnippetRepository,
     private val testPersistenceService: TestPersistenceService,
+    private val lifecycle: com.snippetsearcher.snippet.service.OwnershipLifecycle,
     private val snippetExecutionService: SnippetExecutionService,
 ) {
 
@@ -168,6 +169,7 @@ class TestService(
         write: Boolean = false,
     ) {
 
+        lifecycle.requireActive(snippetId)
         val permission =
             authServiceClient.getPermission(
                 snippetId,

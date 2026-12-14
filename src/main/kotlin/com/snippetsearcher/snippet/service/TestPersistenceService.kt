@@ -18,6 +18,7 @@ import java.util.UUID
 class TestPersistenceService(
     private val testRepository: TestRepository,
     private val snippetRepository: SnippetRepository,
+    private val lifecycle: OwnershipLifecycle,
     private val jdbcTemplate: JdbcTemplate,
     private val logService: LogService,
     private val objectMapper: ObjectMapper,
@@ -28,6 +29,7 @@ class TestPersistenceService(
         snippetId: UUID,
         request: TestCreateRequest,
     ): TestResponseDto {
+        lifecycle.lockActive(snippetId)
 
         val snippet = snippetRepository
             .findById(snippetId)
@@ -77,6 +79,7 @@ class TestPersistenceService(
         testId: UUID,
         request: TestCreateRequest,
     ): TestResponseDto {
+        lifecycle.lockActive(snippetId)
 
         val test = findTest(snippetId, testId)
 
@@ -92,6 +95,7 @@ class TestPersistenceService(
         snippetId: UUID,
         testId: UUID,
     ) {
+        lifecycle.lockActive(snippetId)
 
         val test = findTest(snippetId, testId)
 
@@ -114,6 +118,7 @@ class TestPersistenceService(
         passed: Boolean,
         durationMs: Long,
     ): UUID {
+        lifecycle.lockActive(snippetId)
 
         val test = findTest(snippetId, testId)
 

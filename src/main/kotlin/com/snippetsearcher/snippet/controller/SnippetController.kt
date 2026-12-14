@@ -3,6 +3,9 @@ package com.snippetsearcher.snippet.controller
 import com.snippetsearcher.snippet.dto.Created
 import com.snippetsearcher.snippet.dto.SnippetCreateRequest
 import com.snippetsearcher.snippet.service.SnippetService
+import com.snippetsearcher.snippet.service.PendingCreation
+import org.springframework.http.ResponseEntity
+import org.springframework.web.bind.annotation.ExceptionHandler
 import jakarta.validation.Valid
 import org.springframework.http.HttpStatus
 import org.springframework.security.core.annotation.AuthenticationPrincipal
@@ -27,6 +30,16 @@ import org.springframework.web.bind.annotation.DeleteMapping
 class SnippetController(
     private val snippetService: SnippetService,
 ) {
+
+    @ExceptionHandler(PendingCreation::class)
+    fun pending(exception: PendingCreation): ResponseEntity<Map<String, String>> =
+        ResponseEntity.status(HttpStatus.ACCEPTED).body(
+            mapOf("id" to exception.snippetId.toString(), "status" to "PENDING_REGISTRATION")
+        )
+
+    @GetMapping("/{snippetId}/status")
+    fun status(@PathVariable snippetId: UUID, @AuthenticationPrincipal jwt: Jwt): Map<String, String> =
+        mapOf("id" to snippetId.toString(), "status" to snippetService.lifecycleStatus(snippetId, jwt))
 
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
