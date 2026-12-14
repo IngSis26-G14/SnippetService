@@ -8,10 +8,14 @@ import com.snippetsearcher.snippet.dto.SnippetUIUpdateRequest
 import com.snippetsearcher.snippet.dto.TestCreateRequest
 import com.snippetsearcher.snippet.dto.rules.AnalysisConfigRequest
 import com.snippetsearcher.snippet.dto.snippets.PermissionCheckResponse
+import com.snippetsearcher.snippet.dto.snippets.SnippetPermissionInformation
 import com.snippetsearcher.snippet.dto.validation.ExecutionResponse
 import com.snippetsearcher.snippet.dto.validation.FormatResponse
 import com.snippetsearcher.snippet.dto.validation.LintResponse
 import com.snippetsearcher.snippet.dto.validation.ValidationResponse
+import com.snippetsearcher.snippet.dto.validation.ValidationError
+import com.snippetsearcher.snippet.exception.SnippetValidationException
+import com.snippetsearcher.snippet.service.SnippetMetadataUpdate
 import com.snippetsearcher.snippet.events.AnalysisEventType
 import com.snippetsearcher.snippet.messaging.AnalysisEventConsumer
 import com.snippetsearcher.snippet.messaging.AnalysisEventProcessor
@@ -359,6 +363,295 @@ class AutomaticAnalysisEventProducerTests {
         Mockito.verify(engine, Mockito.times(1)).execute(newSource, "1.0", emptyList())
         consumer.consume()
         assertEquals(1, logCount(id, "format"))
+    }
+
+    private fun updateJwt(fixture: Fixture, writable: Boolean = true): Jwt {
+        val jwt = Jwt.withTokenValue("test-update").header("alg", "test")
+            .subject(fixture.owner).claim("test/user", true).build()
+        Mockito.`when`(auth.getPermission(fixture.id, jwt)).thenReturn(
+            PermissionCheckResponse(fixture.id, fixture.owner, if (writable) "OWNER" else "READ", true, writable, writable)
+        )
+        return jwt
+    }
+
+    @Test
+    fun metadataOnlyUpdateKeepsRevisionLogsAndEvents() {
+        val fixture = seedActive()
+        val jwt = updateJwt(fixture)
+        val old = snippets.findByIdWithLanguage(fixture.id)!!
+        logs.logLinting(old, emptyList(), configs.getLintSnapshot(fixture.owner))
+        logs.logFormatting(old, "formatted", "{}", configs.getFormatSnapshot(fixture.owner))
+        val before = allEventIds()
+        snippetService.updateSnippet(fixture.id, SnippetUIUpdateRequest(name = "  Renamed  ", description = "Notes"), jwt)
+        val changed = snippets.findByIdWithLanguage(fixture.id)!!
+        assertEquals("Renamed", changed.name)
+        assertEquals("Notes", changed.description)
+        assertEquals(old.sourceRevision, changed.sourceRevision)
+        assertEquals(old.codeUrl, changed.codeUrl)
+        assertEquals(old.version, changed.version)
+        assertEquals("valid", logs.getLatestLintStatus(fixture.id, fixture.owner, fixture.revision).status)
+        assertEquals("formatted", logs.getFormattedVersion(fixture.id, fixture.owner, fixture.revision))
+        snippetService.updateSnippet(fixture.id, SnippetUIUpdateRequest(description = "  "), jwt)
+        assertEquals(null, snippets.findByIdWithLanguage(fixture.id)!!.description)
+        // Submitting the already-selected language and version is a no-op.
+        snippetService.updateSnippet(fixture.id, SnippetUIUpdateRequest(languageName = "PrintScript", version = "1.0"), jwt)
+        assertEquals(fixture.revision, currentSource(fixture.id))
+        assertEquals(before, allEventIds())
+        Mockito.verifyNoInteractions(engine)
+        Mockito.verify(assets, Mockito.never()).storeAsset(Mockito.anyString(), Mockito.anyString())
+        Mockito.verify(assets, Mockito.never()).getAsset(Mockito.anyString())
+    }
+
+    @Test
+    fun combinedUpdateCommitsMetadataRevisionAndEvents() {
+        val fixture = seedActive()
+        val jwt = updateJwt(fixture)
+        val source = "println(42);"
+        val before = allEventIds()
+        Mockito.`when`(engine.validate(source, "1.1")).thenReturn(ValidationResponse(true, emptyList()))
+        Mockito.doNothing().`when`(assets).storeAsset(Mockito.anyString(), Mockito.anyString())
+        snippetService.updateSnippet(fixture.id, SnippetUIUpdateRequest(
+            content = source, name = "Changed", description = "New details", languageName = "PrintScript", version = "1.1",
+        ), jwt)
+        val updated = snippets.findByIdWithLanguage(fixture.id)!!
+        assertNotEquals(fixture.revision, updated.sourceRevision)
+        assertEquals("Changed", updated.name)
+        assertEquals("New details", updated.description)
+        assertEquals("PrintScript", updated.language.name)
+        assertEquals("1.1", updated.version)
+        Mockito.verify(engine).validate(source, "1.1")
+        Mockito.verify(assets).storeAsset(updated.assetKey, source)
+        val added = events(fixture.id).filter { it.id !in before }
+        assertEquals(3, added.size)
+        assertEquals(AnalysisEventType.entries.toSet(), added.map { it.type }.toSet())
+        assertTrue(added.all { it.owner == fixture.owner && it.sourceRevision == updated.sourceRevision })
+        assertLatestAnalysisEvents(fixture.id, fixture.owner, updated.sourceRevision)
+    }
+
+    @Test
+    fun versionOnlyUpdateRevalidatesStoredSourceAndEnqueuesEvents() {
+        val fixture = seedActive()
+        val jwt = updateJwt(fixture)
+        val old = snippets.findByIdWithLanguage(fixture.id)!!
+        val source = "println(7);"
+        val before = allEventIds()
+        Mockito.doReturn(source).`when`(assets).getAsset(old.assetKey)
+        Mockito.doNothing().`when`(assets).storeAsset(Mockito.anyString(), Mockito.anyString())
+        Mockito.`when`(engine.validate(source, "1.1")).thenReturn(ValidationResponse(true, emptyList()))
+        snippetService.updateSnippet(fixture.id, SnippetUIUpdateRequest(version = "1.1"), jwt)
+        val updated = snippets.findByIdWithLanguage(fixture.id)!!
+        assertEquals("1.1", updated.version)
+        assertNotEquals(old.sourceRevision, updated.sourceRevision)
+        assertNotEquals(old.assetKey, updated.assetKey)
+        assertEquals(old.name, updated.name)
+        Mockito.verify(engine).validate(source, "1.1")
+        Mockito.verify(assets).getAsset(old.assetKey)
+        Mockito.verify(assets).storeAsset(updated.assetKey, source)
+        val added = events(fixture.id).filter { it.id !in before }
+        assertEquals(3, added.size)
+        assertTrue(added.all { it.sourceRevision == updated.sourceRevision })
+    }
+
+    @Test
+    fun invalidCombinedUpdateDoesNotChangeStoredState() {
+        val fixture = seedActive()
+        val jwt = updateJwt(fixture)
+        val old = snippets.findByIdWithLanguage(fixture.id)!!
+        val before = allEventIds()
+        val diagnostic = ValidationError("Invalid code", 1, 2, "syntax")
+        Mockito.`when`(engine.validate("broken", "1.1"))
+            .thenReturn(ValidationResponse(false, listOf(diagnostic)))
+        val error = assertFailsWith<SnippetValidationException> {
+            snippetService.updateSnippet(fixture.id, SnippetUIUpdateRequest(content = "broken", name = "Must not change", version = "1.1"), jwt)
+        }
+        assertEquals(listOf(diagnostic), error.errors)
+        val current = snippets.findByIdWithLanguage(fixture.id)!!
+        assertEquals(old.name, current.name)
+        assertEquals(old.version, current.version)
+        assertEquals(old.sourceRevision, current.sourceRevision)
+        assertEquals(old.codeUrl, current.codeUrl)
+        assertEquals(before, allEventIds())
+        Mockito.verify(assets, Mockito.never()).storeAsset(Mockito.anyString(), Mockito.anyString())
+    }
+
+    @Test
+    fun unsupportedLanguageOrVersionRejectsUpdate() {
+        val fixture = seedActive()
+        val jwt = updateJwt(fixture)
+        val before = allEventIds()
+        for (request in listOf(SnippetUIUpdateRequest(languageName = "Python"), SnippetUIUpdateRequest(version = "2.0"))) {
+            val error = assertFailsWith<ResponseStatusException> { snippetService.updateSnippet(fixture.id, request, jwt) }
+            assertEquals(400, error.statusCode.value())
+        }
+        assertEquals(fixture.revision, currentSource(fixture.id))
+        assertEquals(before, allEventIds())
+        Mockito.verifyNoInteractions(engine)
+    }
+
+    @Test
+    fun readOnlyCannotEditMetadataOrContent() {
+        val fixture = seedActive()
+        val jwt = updateJwt(fixture, writable = false)
+        val before = allEventIds()
+        for (request in listOf(SnippetUIUpdateRequest(name = "Forbidden"), SnippetUIUpdateRequest(content = "println(9);"))) {
+            val error = assertFailsWith<ResponseStatusException> { snippetService.updateSnippet(fixture.id, request, jwt) }
+            assertEquals(403, error.statusCode.value())
+        }
+        assertEquals(fixture.revision, currentSource(fixture.id))
+        assertEquals(before, allEventIds())
+        Mockito.verifyNoInteractions(engine)
+    }
+
+    @Test
+    fun staleMetadataUpdateCannotOverwriteNewerSource() {
+        val fixture = seedActive()
+        val latest = replaceSource(fixture)
+        val before = allEventIds()
+        val error = assertFailsWith<ResponseStatusException> {
+            persistence.updateMetadata(fixture.id, fixture.revision, SnippetMetadataUpdate.from(SnippetUIUpdateRequest(name = "Stale")))
+        }
+        assertEquals(409, error.statusCode.value())
+        val current = snippets.findByIdWithLanguage(fixture.id)!!
+        assertEquals(latest, current.sourceRevision)
+        assertEquals("V11 fixture", current.name)
+        assertEquals(before, allEventIds())
+    }
+
+    @Test
+    fun outboxFailureRollsBackCombinedUpdate() {
+        val fixture = seedActive()
+        val jwt = updateJwt(fixture)
+        val old = snippets.findByIdWithLanguage(fixture.id)!!
+        val before = allEventIds()
+        val source = "println(100);"
+        Mockito.`when`(engine.validate(source, "1.1")).thenReturn(ValidationResponse(true, emptyList()))
+        Mockito.doNothing().`when`(assets).storeAsset(Mockito.anyString(), Mockito.anyString())
+        assertFailsWith<DataIntegrityViolationException> {
+            TransactionTemplate(transactionManager).execute {
+                jdbc.execute("ALTER TABLE analysis_outbox ADD CONSTRAINT stage_a_reject_new_revision CHECK (snippet_id <> '${fixture.id}'::uuid OR source_revision = '${fixture.revision}'::uuid)")
+                snippetService.updateSnippet(fixture.id, SnippetUIUpdateRequest(content = source, name = "Must roll back", description = "New", version = "1.1"), jwt)
+            }
+        }
+        val current = snippets.findByIdWithLanguage(fixture.id)!!
+        assertEquals(old.name, current.name)
+        assertEquals(old.description, current.description)
+        assertEquals(old.version, current.version)
+        assertEquals(old.sourceRevision, current.sourceRevision)
+        assertEquals(old.codeUrl, current.codeUrl)
+        assertEquals(before, allEventIds())
+    }
+
+
+    private fun complianceJwt(owner: String): Jwt = Jwt.withTokenValue("test")
+        .header("alg", "test").subject(owner).claim("test/user", true).build()
+
+    private fun allowListing(jwt: Jwt, vararg fixtures: Pair<Fixture, String>) {
+        Mockito.`when`(auth.getAccessibleSnippets(jwt)).thenReturn(fixtures.map { (fixture, permission) ->
+            SnippetPermissionInformation(fixture.id, fixture.owner, null, null, permission)
+        })
+    }
+
+    private fun markCompliance(fixture: Fixture, valid: Boolean) {
+        configs.updateLintConfig(fixture.owner, changedRules())
+        val snippet = snippets.findByIdWithLanguage(fixture.id)!!
+        val violations = if (valid) emptyList() else listOf(
+            com.snippetsearcher.snippet.dto.validation.ValidationError("invalid", 1, 1, "test-rule"),
+        )
+        logs.logLinting(snippet, violations, configs.getLintSnapshot(fixture.owner))
+    }
+
+    @Test
+    fun complianceSortOrdersAllMatchesBeforePagination() {
+        val owner = newOwner()
+        val jwt = complianceJwt(owner)
+        val invalid = seedActive(owner)
+        val pending = seedActive(owner)
+        val valid = seedActive(owner)
+        markCompliance(invalid, false)
+        markCompliance(valid, true)
+        allowListing(jwt, invalid to "OWNER", pending to "OWNER", valid to "OWNER")
+        fun page(p: Int, direction: String) = snippetService.listSnippets(
+            jwt, p, 1, null, null, "all", "all", "compliance", direction,
+        )
+        for ((direction, expected) in listOf("asc" to listOf(valid, pending, invalid), "desc" to listOf(invalid, pending, valid))) {
+            expected.forEachIndexed { index, fixture ->
+                val result = page(index, direction)
+                assertEquals(3L, result.count)
+                assertEquals(fixture.id, result.snippets.single().id)
+            }
+        }
+        assertEquals(emptyList(), page(3, "asc").snippets)
+        assertEquals(emptyList(), snippetService.listSnippets(jwt, Int.MAX_VALUE, 100, null, null, "all", "all", "compliance", "asc").snippets)
+    }
+
+    @Test
+    fun complianceSortRespectsScopeFiltersAndActiveOwnership() {
+        val owner = newOwner()
+        val jwt = complianceJwt(owner)
+        val owned = seedActive(owner)
+        val shared = seedActive()
+        val pendingRegistration = seedPending(owner)
+        val inaccessible = seedActive()
+        val wrongOwner = seedActive()
+        markCompliance(owned, false)
+        markCompliance(shared, true)
+        markCompliance(inaccessible, true)
+        jdbc.update("UPDATE snippet SET name=? WHERE id=?", "Search target", shared.id)
+        Mockito.`when`(auth.getAccessibleSnippets(jwt)).thenReturn(listOf(
+            SnippetPermissionInformation(owned.id, owner, null, null, "OWNER"),
+            SnippetPermissionInformation(shared.id, shared.owner, null, null, "READ"),
+            SnippetPermissionInformation(pendingRegistration.id, owner, null, null, "OWNER"),
+            SnippetPermissionInformation(wrongOwner.id, owner, null, null, "READ"),
+        ))
+        fun listing(scope: String, compliance: String, name: String? = null, language: String? = null) =
+            snippetService.listSnippets(jwt, 0, 10, name, language, scope, compliance, "compliance", "asc")
+        assertEquals(listOf(shared.id, owned.id), listing("all", "all").snippets.map { it.id })
+        assertEquals(listOf(shared.id), listing("shared", "valid", "search", "printscript").snippets.map { it.id })
+        assertEquals(listOf(owned.id), listing("owned", "invalid").snippets.map { it.id })
+        assertEquals(0L, listing("shared", "invalid").count)
+        assertEquals(0L, listing("all", "all", language = "unsupported").count)
+        assertEquals(0L, listing("all", "all", name = "no match").count)
+    }
+
+    @Test
+    fun complianceSortIgnoresObsoleteSourceAndConfigurationResults() {
+        val owner = newOwner()
+        val jwt = complianceJwt(owner)
+        val changed = seedActive(owner)
+        val current = seedActive(owner)
+        markCompliance(changed, false)
+        val staleConfig = configs.getLintSnapshot(owner)
+        configs.updateLintConfig(owner, AnalysisConfigRequest(emptyMap()))
+        // Persist a late result with an obsolete config revision, deliberately bypassing
+        // the normal finalizer to exercise the read-side revision guard.
+        logs.logLinting(snippets.findByIdWithLanguage(changed.id)!!, emptyList(), staleConfig)
+        val oldSource = snippets.findByIdWithLanguage(changed.id)!!
+        replaceSource(changed)
+        logs.logLinting(oldSource, emptyList(), configs.getLintSnapshot(owner))
+        logs.logLinting(snippets.findByIdWithLanguage(current.id)!!, emptyList(), configs.getLintSnapshot(owner))
+        allowListing(jwt, changed to "OWNER", current to "OWNER")
+        val result = snippetService.listSnippets(jwt, 0, 10, null, null, "all", "all", "compliance", "asc")
+        assertEquals(listOf(current.id, changed.id), result.snippets.map { it.id })
+        assertEquals(listOf("valid", "pending"), result.snippets.map { it.compliance })
+        val pending = snippetService.listSnippets(jwt, 0, 10, null, null, "all", "pending", "compliance", "asc")
+        assertEquals(listOf(changed.id), pending.snippets.map { it.id })
+    }
+
+    @Test
+    fun complianceSortUsesStableTieOrderAndEmptyPermissions() {
+        val owner = newOwner()
+        val jwt = complianceJwt(owner)
+        val older = seedActive(owner)
+        val newer = seedActive(owner)
+        jdbc.update("UPDATE snippet SET created_at=? WHERE id=?", LocalDateTime.of(2020, 1, 1, 0, 0), older.id)
+        jdbc.update("UPDATE snippet SET created_at=? WHERE id=?", LocalDateTime.of(2021, 1, 1, 0, 0), newer.id)
+        allowListing(jwt, older to "OWNER", newer to "OWNER")
+        for (direction in listOf("asc", "desc")) {
+            val result = snippetService.listSnippets(jwt, 0, 10, null, null, "all", "all", "compliance", direction)
+            assertEquals(listOf(newer.id, older.id), result.snippets.map { it.id })
+        }
+        allowListing(jwt)
+        assertEquals(0L, snippetService.listSnippets(jwt, 0, 10, null, null, "all", "all", "compliance", "asc").count)
     }
 
     private fun newOwner() = "owner-${UUID.randomUUID()}"
