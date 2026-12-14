@@ -184,12 +184,20 @@ class LogService(
         return savedLog
     }
 
-    // Traer el último estado de linting de un snippet
-    fun getLatestLintStatus(snippetId: UUID): LintStatus {
-        val latestLog =
-            logRepository.findFirstBySnippetIdAndTagNameOrderByDateDesc(snippetId, "lint")
+    fun getLatestLintStatus(
+        snippetId: UUID,
+        ownerId: String,
+        sourceRevision: UUID? = null,
+    ): LintStatus {
+
+        val latestLog = logRepository.findCurrentLintLog(
+            snippetId,
+            ownerId,
+            sourceRevision,
+        )
 
         if (latestLog == null) {
+
             return LintStatus(
                 snippetId = snippetId,
                 status = "pending",
@@ -198,10 +206,14 @@ class LogService(
             )
         }
 
-        val dataEntries = dataRepository.findByLogId(latestLog.id)
-        val dataMap = dataEntries.associate { it.name to it.data }
+        val dataEntries =
+            dataRepository.findByLogId(latestLog.id)
+
+        val dataMap =
+            dataEntries.associate { it.name to it.data }
 
         val status = dataMap["status"] ?: "pending"
+
         val errors = parseErrorsFromData(dataMap)
 
         return LintStatus(
@@ -212,14 +224,24 @@ class LogService(
         )
     }
 
-    // Traer la versión formateada de un snippet
-    fun getFormattedVersion(snippetId: UUID): String? {
-        val latestLog =
-            logRepository.findFirstBySnippetIdAndTagNameOrderByDateDesc(snippetId, "format")
-                ?: return null
+    fun getFormattedVersion(
+        snippetId: UUID,
+        ownerId: String,
+        sourceRevision: UUID? = null,
+    ): String? {
 
-        val dataEntries = dataRepository.findByLogId(latestLog.id)
-        return dataEntries.find { it.name == "formatted_code" }?.data
+        val latestLog = logRepository.findCurrentFormatLog(
+            snippetId,
+            ownerId,
+            sourceRevision,
+        ) ?: return null
+
+        val dataEntries =
+            dataRepository.findByLogId(latestLog.id)
+
+        return dataEntries
+            .find { it.name == "formatted_code" }
+            ?.data
     }
 
     // Traer el historial de ejecuciones de tests para un test específico
@@ -306,17 +328,26 @@ class LogService(
     }
 
     fun getSnippetIdsByCompliance(
-        snippetIds: List<UUID>,
+        ownersBySnippetId: Map<UUID, String>,
         compliance: String,
     ): List<UUID> {
+
         if (compliance == "all") {
-            return snippetIds
+
+            return ownersBySnippetId.keys.toList()
         }
 
-        return snippetIds.filter { snippetId ->
-            val lintStatus = getLatestLintStatus(snippetId)
-            lintStatus.status == compliance
-        }
+        return ownersBySnippetId.entries
+            .filter { (snippetId, ownerId) ->
+
+                val lintStatus = getLatestLintStatus(
+                    snippetId,
+                    ownerId,
+                )
+
+                lintStatus.status == compliance
+            }
+            .map { it.key }
     }
 
     @Transactional

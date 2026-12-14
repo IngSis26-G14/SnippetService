@@ -146,8 +146,11 @@ class SnippetService(
             )
 
         // 5. Retrieve linting status
-        val lintStatus = logService.getLatestLintStatus(snippetId)
-
+        val lintStatus = logService.getLatestLintStatus(
+            snippetId = snippet.id,
+            ownerId = ownership.requireOwnerId(),
+            sourceRevision = snippet.sourceRevision,
+        )
         // 6. Build the response
         return SnippetContentDto(
             id = snippet.id,
@@ -250,9 +253,15 @@ class SnippetService(
         val permissionMap = filteredPermissions
             .associateBy { it.snippetId }
 
+        val ownersBySnippetId =
+            permissionMap.mapValues { (_, ownership) ->
+
+                ownership.requireOwnerId()
+            }
+
         // 4. Filter according to lint compliance
         val snippetIds = logService.getSnippetIdsByCompliance(
-            permissionMap.keys.toList(),
+            ownersBySnippetId,
             compliance,
         )
 
@@ -312,9 +321,11 @@ class SnippetService(
                     ?: ownership.ownerEmail
                     ?: ownership.ownerId
                     ?: "Unknown",
-                compliance = logService
-                    .getLatestLintStatus(snippet.id)
-                    .status,
+                compliance = logService.getLatestLintStatus(
+                    snippetId = snippet.id,
+                    ownerId = ownership.requireOwnerId(),
+                    sourceRevision = snippet.sourceRevision,
+                ).status,
             )
         }
 

@@ -40,6 +40,7 @@ import kotlin.test.assertNull
 import com.snippetsearcher.snippet.service.AnalysisConfigService
 import com.snippetsearcher.snippet.dto.rules.AnalysisConfigRequest
 import tools.jackson.databind.node.JsonNodeFactory
+import com.snippetsearcher.snippet.dto.snippets.SnippetPermissionInformation
 
 @Testcontainers
 @SpringBootTest(properties = [
@@ -146,8 +147,8 @@ class SnippetServiceApplicationTests {
             )
         }
         assertEquals(HttpStatus.CONFLICT, stale.statusCode)
-        assertNull(logs.getFormattedVersion(id))
-        assertEquals("pending", logs.getLatestLintStatus(id).status)
+        assertNull(logs.getFormattedVersion(id, "owner"))
+        assertEquals("pending", logs.getLatestLintStatus(id, "owner").status)
         analysis.saveFormatting(
             id,
             current.sourceRevision,
@@ -155,7 +156,7 @@ class SnippetServiceApplicationTests {
             "{}",
             formatSnapshot,
         )
-        assertEquals("current", logs.getFormattedVersion(id))
+        assertEquals("current", logs.getFormattedVersion(id, "owner"))
         val newRules = AnalysisConfigRequest(
             rules = mapOf(
                 "enforce-spacing-around-equals" to
@@ -186,6 +187,123 @@ class SnippetServiceApplicationTests {
         assertEquals(
             HttpStatus.CONFLICT,
             staleConfig.statusCode,
+        )
+
+        // Previous formatting is no longer current
+        assertNull(
+            logs.getFormattedVersion(id, "owner")
+        )
+
+// Persist formatting using the new revision
+        analysis.saveFormatting(
+            id,
+            current.sourceRevision,
+            "fresh formatting",
+            """{"enforce-spacing-around-equals":true}""",
+            newSnapshot,
+        )
+
+// New formatting is now available
+        assertEquals(
+            "fresh formatting",
+            logs.getFormattedVersion(id, "owner"),
+        )
+
+// Saving the same configuration preserves its revision
+        configs.updateFormatConfig("owner", newRules)
+
+        assertEquals(
+            newSnapshot.revision,
+            configs.getFormatSnapshot("owner").revision,
+        )
+
+        val currentLintSnapshot =
+            configs.getLintSnapshot("owner")
+
+        analysis.saveLinting(
+            id,
+            current.sourceRevision,
+            emptyList(),
+            currentLintSnapshot,
+        )
+
+        assertEquals(
+            "valid",
+            logs.getLatestLintStatus(id, "owner").status,
+        )
+
+        val newLintRules = AnalysisConfigRequest(
+            rules = mapOf(
+                "identifier_format" to
+                        JsonNodeFactory.instance.stringNode(
+                            "snake case"
+                        )
+            )
+        )
+
+        configs.updateLintConfig(
+            "owner",
+            newLintRules,
+        )
+
+        assertEquals(
+            "pending",
+            logs.getLatestLintStatus(id, "owner").status,
+        )
+
+// Changing lint rules does not invalidate formatting
+        assertEquals(
+            "fresh formatting",
+            logs.getFormattedVersion(id, "owner"),
+        )
+
+        val readerJwt = Jwt.withTokenValue("reader-token")
+            .header("alg", "test")
+            .subject("reader")
+            .build()
+
+        Mockito.`when`(
+            auth.getPermission(id, readerJwt)
+        ).thenReturn(
+            PermissionCheckResponse(
+                id,
+                "reader",
+                "READ",
+                true,
+                false,
+                false,
+            )
+        )
+
+        Mockito.`when`(
+            auth.getAccessibleSnippets(readerJwt)
+        ).thenReturn(
+            listOf(
+                SnippetPermissionInformation(
+                    snippetId = id,
+                    ownerId = "owner",
+                    ownerEmail = null,
+                    ownerName = null,
+                    permission = "READ",
+                )
+            )
+        )
+
+        assertEquals(
+            "fresh formatting",
+            downloads.downloadSnippet(
+                id,
+                "formatted",
+                readerJwt,
+            ),
+        )
+
+        assertEquals(
+            "pending",
+            downloads.getLintStatus(
+                id,
+                readerJwt,
+            ).status,
         )
     }
 
@@ -220,4 +338,6 @@ class SnippetServiceApplicationTests {
             registry.add("spring.datasource.password", postgres::getPassword)
         }
     }
+
+
 }
