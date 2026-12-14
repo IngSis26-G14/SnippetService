@@ -56,6 +56,12 @@ import com.nimbusds.jose.jwk.RSAKey
 import com.nimbusds.jose.jwk.source.ImmutableJWKSet
 import com.snippetsearcher.snippet.service.InteractiveExecutionGatewayService
 import com.snippetsearcher.snippet.service.InteractiveSource
+import com.snippetsearcher.snippet.service.ProgressiveTestExecutionService
+import com.snippetsearcher.snippet.service.PreparedProgressiveTest
+import com.snippetsearcher.snippet.dto.TestResponseDto
+import com.snippetsearcher.snippet.dto.tests.TestRunResponse
+import com.snippetsearcher.snippet.dto.validation.ExecutionResponse
+import com.snippetsearcher.snippet.dto.validation.ValidationError
 import com.snippetsearcher.snippet.websocket.InteractiveExecutionWebSocketHandler
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.ScheduledThreadPoolExecutor
@@ -86,6 +92,7 @@ class InteractiveExecutionGatewayTests {
     @MockitoBean private lateinit var snippets: SnippetRepository
     @MockitoBean private lateinit var lifecycle: OwnershipLifecycle
     @MockitoBean private lateinit var interactiveClient: PrintScriptInteractiveClient
+    @MockitoBean private lateinit var progressive: ProgressiveTestExecutionService
     private val id = UUID.randomUUID()
     private val revision = UUID.randomUUID()
     private val source = "println(1);"
@@ -131,6 +138,411 @@ class InteractiveExecutionGatewayTests {
         Mockito.doAnswer { call ->
             testClient!!.connect(call.getArgument(0))
         }.`when`(interactiveClient).connect(Mockito.any(WebSocket.Listener::class.java) ?: object : WebSocket.Listener {})
+    }
+
+    private fun setupProgressive(inputs: List<String>, expected: List<String>): PreparedProgressiveTest {
+        setupAuthorized()
+        val prepared = PreparedProgressiveTest(id, InteractiveSource(source, "1.1", revision, "owner"),
+            TestResponseDto(UUID.randomUUID(), "Example test", inputs, expected))
+        val jwt = Jwt.withTokenValue("test-token").header("alg", "RS256").subject("owner")
+            .expiresAt(Instant.now().plusSeconds(60)).build()
+        Mockito.doReturn(jwt to prepared).`when`(progressive).prepare(
+            Mockito.anyString(), Mockito.eq(id) ?: id, Mockito.eq(prepared.test.id) ?: prepared.test.id,
+            Mockito.any<() -> Boolean>() ?: { true },
+        )
+        return prepared
+    }
+
+    private fun startTest(socket: WebSocket, prepared: PreparedProgressiveTest) = send(socket,
+        """{"type":"START_TEST","accessToken":"test-token","snippetId":"$id","testId":"${prepared.test.id}"}""")
+
+    private fun expectProgressiveResult(prepared: PreparedProgressiveTest, execution: ExecutionResponse): UUID {
+        val logId = UUID.randomUUID()
+        Mockito.doAnswer { call ->
+            val duration = call.getArgument<Long>(2)
+            val passed = execution.success && execution.output == prepared.test.output
+            TestRunResponse(prepared.test.id, if (passed) "passed" else "failed", execution.output,
+                prepared.test.output, execution.errors, duration, logId)
+        }.`when`(progressive).complete(Mockito.eq(prepared) ?: prepared,
+            Mockito.eq(execution) ?: execution, Mockito.anyLong())
+        return logId
+    }
+
+    @Test fun progressiveTestFeedsStoredInputsAndStreamsOnlyOutputs() {
+        val prepared = setupProgressive(listOf("2", "3"), listOf("hello", "next"))
+        val execution = ExecutionResponse(true, listOf("hello", "next"), emptyList())
+        val logId = expectProgressiveResult(prepared, execution)
+        val (socket, receiver) = connect()
+        try {
+            startTest(socket, prepared)
+            for (text in listOf("hello", "next")) {
+                val output = upstream.mapper.readTree(receiver.next())
+                assertEquals("OUTPUT", output.path("type").asText())
+                assertEquals(text, output.path("text").asText())
+            }
+            val terminal = upstream.mapper.readTree(receiver.next())
+            assertEquals("TEST_RESULT", terminal.path("type").asText())
+            assertEquals("passed", terminal.path("result").path("status").asText())
+            assertEquals(logId.toString(), terminal.path("result").path("logId").asText())
+            for ((index, value) in listOf("2", "3").withIndex()) {
+                val input = upstream.mapper.readTree(requireNotNull(upstream.inputs.poll(5, TimeUnit.SECONDS)))
+                assertEquals((index + 1).toLong(), input.path("requestId").longValue())
+                assertEquals(value, input.path("value").asText())
+            }
+            Mockito.verify(progressive).complete(Mockito.eq(prepared) ?: prepared,
+                Mockito.eq(execution) ?: execution, Mockito.anyLong())
+            receiver.closed.get(5, TimeUnit.SECONDS)
+        } finally { socket.abort() }
+    }
+
+    @Test fun progressiveTestWithMissingInputPersistsFailureWithoutPrompt() {
+        val prepared = setupProgressive(emptyList(), listOf("hello"))
+        val execution = ExecutionResponse(false, listOf("hello"), listOf(
+            ValidationError("The program requires additional input", null, null, "runtime"),
+        ))
+        expectProgressiveResult(prepared, execution)
+        val (socket, receiver) = connect()
+        try {
+            startTest(socket, prepared)
+            assertEquals("OUTPUT", upstream.mapper.readTree(receiver.next()).path("type").asText())
+            val terminal = upstream.mapper.readTree(receiver.next())
+            assertEquals("TEST_RESULT", terminal.path("type").asText())
+            assertEquals("failed", terminal.path("result").path("status").asText())
+            assertTrue(upstream.inputs.isEmpty())
+            Mockito.verify(progressive).complete(Mockito.eq(prepared) ?: prepared,
+                Mockito.eq(execution) ?: execution, Mockito.anyLong())
+            receiver.closed.get(5, TimeUnit.SECONDS)
+        } finally { socket.abort() }
+    }
+
+    // V13C.3A: exercise the real gateway with controllable transport/service doubles.
+    // Direct listener callbacks deliberately allow late events after downstream.abort().
+    private inner class ProgressiveHarness(
+        inputs: List<String> = emptyList(),
+        expected: List<String> = emptyList(),
+        private val prepareFailure: RuntimeException? = null,
+        private val completionFailure: RuntimeException? = null,
+        private val beforeCompletion: () -> Unit = {},
+    ) : AutoCloseable {
+        private val mapper = upstream.mapper
+        private val gateway = Mockito.mock(InteractiveExecutionGatewayService::class.java)
+        private val client = Mockito.mock(PrintScriptInteractiveClient::class.java)
+        private val service = Mockito.mock(ProgressiveTestExecutionService::class.java)
+        private val downstream = Mockito.mock(WebSocket::class.java)
+        private val listener = CompletableFuture<WebSocket.Listener>()
+        private val ready = CountDownLatch(1)
+        private val closed = CountDownLatch(1)
+        private val open = java.util.concurrent.atomic.AtomicBoolean(true)
+        private val socket = mockBrowser("progressive-${UUID.randomUUID()}")
+        private val messages = LinkedBlockingQueue<String>()
+        private val commands = LinkedBlockingQueue<String>()
+        private val executions = LinkedBlockingQueue<ExecutionResponse>()
+        private val prepared = PreparedProgressiveTest(
+            id, InteractiveSource(source, "1.1", revision, "owner"),
+            TestResponseDto(UUID.randomUUID(), "Robustness test", inputs, expected),
+        )
+        private val logId = UUID.randomUUID()
+        private val handler = InteractiveExecutionWebSocketHandler(
+            gateway, client, mapper, 2, 1, 2, 10_000, 5_000, 30_000, service,
+        )
+
+        init {
+            val jwt = Jwt.withTokenValue("test-token").header("alg", "RS256").subject("owner")
+                .expiresAt(Instant.now().plusSeconds(60)).build()
+            Mockito.doAnswer {
+                prepareFailure?.let { throw it }
+                jwt to prepared
+            }.`when`(service).prepare(
+                Mockito.eq("test-token") ?: "test-token", Mockito.eq(id) ?: id,
+                Mockito.eq(prepared.test.id) ?: prepared.test.id,
+                Mockito.any<() -> Boolean>() ?: { true },
+            )
+            Mockito.doAnswer { call ->
+                val execution = call.getArgument<ExecutionResponse>(1)
+                executions.add(execution)
+                beforeCompletion()
+                completionFailure?.let { throw it }
+                val duration = call.getArgument<Long>(2)
+                val passed = execution.success && execution.output == prepared.test.output
+                TestRunResponse(prepared.test.id, if (passed) "passed" else "failed",
+                    execution.output, prepared.test.output, execution.errors, duration, logId)
+            }.`when`(service).complete(
+                Mockito.eq(prepared) ?: prepared,
+                Mockito.any(ExecutionResponse::class.java) ?: ExecutionResponse(false, emptyList(), emptyList()),
+                Mockito.anyLong(),
+            )
+            Mockito.doAnswer { call ->
+                listener.complete(call.getArgument(0))
+                CompletableFuture.completedFuture(downstream)
+            }.`when`(client).connect(Mockito.any(WebSocket.Listener::class.java) ?: object : WebSocket.Listener {})
+            Mockito.doAnswer { call ->
+                commands.add(call.getArgument<String>(0))
+                CompletableFuture.completedFuture(downstream)
+            }.`when`(downstream).sendText(Mockito.anyString(), Mockito.eq(true))
+            Mockito.doAnswer { ready.countDown(); null }.`when`(downstream).request(1)
+            Mockito.`when`(socket.isOpen).thenAnswer { open.get() }
+            Mockito.doAnswer { call ->
+                messages.add(call.getArgument<TextMessage>(0).payload)
+                null
+            }.`when`(socket).sendMessage(Mockito.any(TextMessage::class.java) ?: TextMessage(""))
+            Mockito.doAnswer { open.set(false); closed.countDown(); null }.`when`(socket).close()
+        }
+
+        fun start(expectReady: Boolean = true) {
+            handler.afterConnectionEstablished(socket)
+            command("""{"type":"START_TEST","accessToken":"test-token","snippetId":"$id","testId":"${prepared.test.id}"}""")
+            if (expectReady) assertTrue(ready.await(5, TimeUnit.SECONDS), "Gateway did not become READY")
+        }
+
+        fun command(payload: String) = handler.handleMessage(socket, TextMessage(payload))
+        fun event(payload: String) {
+            listener.get(5, TimeUnit.SECONDS).onText(downstream, payload, true)
+        }
+        fun output(text: String) = event(mapper.writeValueAsString(mapOf("type" to "OUTPUT", "text" to text)))
+        fun complete() = event("""{"type":"COMPLETED"}""")
+        fun cancel() = command("""{"type":"CANCEL"}""")
+        fun disconnect() {
+            open.set(false)
+            handler.afterConnectionClosed(socket, CloseStatus.NORMAL)
+        }
+        fun downstreamDisconnect() {
+            listener.get(5, TimeUnit.SECONDS).onClose(downstream, 1000, "")
+        }
+        fun next() = mapper.readTree(messages.poll(5, TimeUnit.SECONDS) ?: error("Missing gateway event"))
+        fun assertOutput(expected: String) {
+            val node = next()
+            assertEquals("OUTPUT", node.path("type").asText())
+            assertEquals(expected, node.path("text").asText())
+        }
+        fun assertTerminal(type: String, text: String? = null): tools.jackson.databind.JsonNode {
+            val node = next()
+            assertEquals(type, node.path("type").asText())
+            if (text != null) assertEquals(text, node.path("text").asText())
+            assertTrue(closed.await(5, TimeUnit.SECONDS), "Browser was not closed")
+            assertTrue(messages.isEmpty(), "Unexpected additional browser events")
+            return node
+        }
+        fun assertAborted() {
+            Mockito.verify(downstream, Mockito.timeout(5000).atLeastOnce()).abort()
+        }
+        fun assertNoDownstreamConnection() {
+            Mockito.verifyNoInteractions(client)
+        }
+        fun assertNoManualOrAutomaticInput() {
+            assertEquals(listOf("START"), commands.map { mapper.readTree(it).path("type").asText() })
+        }
+        fun assertNoBrowserEvents() { assertTrue(messages.isEmpty()) }
+        fun assertExecutions(vararg expected: ExecutionResponse) {
+            // Drain gateway closures before asserting the final invocation count.
+            handler.shutdown()
+            Mockito.verify(service, Mockito.times(expected.size)).complete(
+                Mockito.eq(prepared) ?: prepared,
+                Mockito.any(ExecutionResponse::class.java) ?: ExecutionResponse(false, emptyList(), emptyList()),
+                Mockito.anyLong(),
+            )
+            assertEquals(expected.toList(), executions.toList())
+        }
+        override fun close() { handler.shutdown() }
+    }
+
+    @Test fun progressiveCancelWinsBeforeCompletion() {
+        ProgressiveHarness().use { h ->
+            h.start()
+            h.cancel()
+            h.complete() // Simulate a queued callback arriving after CANCEL selected CLOSING.
+            h.assertTerminal("CANCELLED")
+            h.assertAborted()
+            h.assertExecutions()
+        }
+    }
+
+    @Test fun progressiveCompletionWinsOverCancelAndDuplicateCompletion() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        ProgressiveHarness(expected = listOf("first"), beforeCompletion = {
+            entered.countDown()
+            check(release.await(10, TimeUnit.SECONDS)) { "Completion was not released" }
+        }).use { h ->
+            try {
+                h.start()
+                h.output("first")
+                h.assertOutput("first")
+                h.complete()
+                assertTrue(entered.await(5, TimeUnit.SECONDS))
+                // Persistence is in flight, so CLOSING must already have been selected.
+                h.cancel()
+                h.complete()
+                h.output("late")
+                h.assertNoBrowserEvents()
+                release.countDown()
+                val terminal = h.assertTerminal("TEST_RESULT")
+                assertEquals("passed", terminal.path("result").path("status").asText())
+                h.assertExecutions(ExecutionResponse(true, listOf("first"), emptyList()))
+                h.assertAborted()
+            } finally { release.countDown() }
+        }
+    }
+
+    @Test fun progressiveDuplicateCompletionAfterCloseDoesNotPersistAgain() {
+        ProgressiveHarness().use { h ->
+            h.start()
+            h.complete()
+            h.assertTerminal("TEST_RESULT")
+            h.complete()
+            h.assertExecutions(ExecutionResponse(true, emptyList(), emptyList()))
+            h.assertNoBrowserEvents()
+        }
+    }
+
+    @Test fun progressiveBrowserDisconnectWinsBeforeCompletion() {
+        ProgressiveHarness().use { h ->
+            h.start()
+            h.disconnect()
+            h.complete()
+            h.assertAborted()
+            h.assertExecutions()
+            h.assertNoBrowserEvents()
+        }
+    }
+
+    @Test fun progressiveSelectedCompletionPersistsDespiteBrowserDisconnect() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        ProgressiveHarness(beforeCompletion = {
+            entered.countDown()
+            check(release.await(10, TimeUnit.SECONDS)) { "Completion was not released" }
+        }).use { h ->
+            try {
+                h.start()
+                h.complete()
+                assertTrue(entered.await(5, TimeUnit.SECONDS))
+                h.disconnect()
+                release.countDown()
+                h.assertExecutions(ExecutionResponse(true, emptyList(), emptyList()))
+                h.assertAborted()
+                h.assertNoBrowserEvents()
+            } finally { release.countDown() }
+        }
+    }
+
+    @Test fun progressiveManualInputIsRejected() {
+        ProgressiveHarness(inputs = listOf("stored")).use { h ->
+            h.start()
+            h.command("""{"type":"INPUT","requestId":1,"value":"injected"}""")
+            h.assertTerminal("FAILED", "Invalid command")
+            h.assertNoManualOrAutomaticInput()
+            h.assertExecutions()
+            h.assertAborted()
+        }
+    }
+
+    @Test fun progressiveAuthorizationFailureDoesNotConnectDownstream() {
+        val denied = org.springframework.web.server.ResponseStatusException(
+            org.springframework.http.HttpStatus.FORBIDDEN, "READ permission required",
+        )
+        ProgressiveHarness(prepareFailure = denied).use { h ->
+            h.start(expectReady = false)
+            h.assertTerminal("FAILED", "Execution unavailable")
+            h.assertExecutions()
+            h.assertNoDownstreamConnection()
+        }
+    }
+
+    @Test fun progressiveGenericFailureDoesNotPersistTestResult() {
+        ProgressiveHarness().use { h ->
+            h.start()
+            h.event("""{"type":"FAILED","errors":[]}""")
+            h.assertTerminal("FAILED")
+            h.assertExecutions()
+            h.assertAborted()
+        }
+    }
+
+    @Test fun progressiveStructuredRuntimeErrorsAreDeserializedAndPersisted() {
+        val error = ValidationError("Invalid operation", 2, 4, "runtime")
+        ProgressiveHarness(expected = listOf("first")).use { h ->
+            h.start()
+            h.output("first")
+            h.assertOutput("first")
+            h.event("""{"type":"FAILED","errors":[{"message":"Invalid operation","line":2,"column":4,"rule":"runtime"}]}""")
+            val result = h.assertTerminal("TEST_RESULT").path("result")
+            assertEquals("failed", result.path("status").asText())
+            assertEquals("Invalid operation", result.path("errors").get(0).path("message").asText())
+            h.assertExecutions(ExecutionResponse(false, listOf("first"), listOf(error)))
+        }
+    }
+
+    @Test fun progressiveOutputCharacterLimitRejectsOverflow() {
+        ProgressiveHarness().use { h ->
+            h.start()
+            val boundary = "x".repeat(100_000)
+            h.output(boundary)
+            h.assertOutput(boundary)
+            h.output("x")
+            h.assertTerminal("FAILED", "Downstream protocol error")
+            h.assertExecutions()
+            h.assertAborted()
+        }
+    }
+
+    @Test fun progressiveOutputCountLimitRejectsOverflow() {
+        ProgressiveHarness().use { h ->
+            h.start()
+            repeat(1_000) {
+                h.output("")
+                h.assertOutput("")
+            }
+            h.output("")
+            h.assertTerminal("FAILED", "Downstream protocol error")
+            h.assertExecutions()
+            h.assertAborted()
+        }
+    }
+
+    @Test fun progressiveUnsupportedStoredInputIsNotSilentlyModified() {
+        ProgressiveHarness(inputs = listOf("first\nsecond")).use { h ->
+            h.start()
+            h.event("""{"type":"INPUT_REQUIRED","requestId":1,"text":"Name?"}""")
+            h.assertTerminal("FAILED", "Stored input cannot be streamed")
+            h.assertNoManualOrAutomaticInput()
+            h.assertExecutions()
+        }
+    }
+
+    @Test fun progressiveDownstreamDisconnectDoesNotPersistPartialResult() {
+        ProgressiveHarness().use { h ->
+            h.start()
+            h.output("partial")
+            h.assertOutput("partial")
+            h.downstreamDisconnect()
+            h.assertTerminal("FAILED", "Execution connection closed")
+            h.assertExecutions()
+            h.assertAborted()
+        }
+    }
+
+    @Test fun progressiveStalePersistenceConflictBecomesFailureNotTestResult() {
+        val stale = org.springframework.web.server.ResponseStatusException(
+            org.springframework.http.HttpStatus.CONFLICT, "Snippet source changed during execution",
+        )
+        ProgressiveHarness(completionFailure = stale).use { h ->
+            h.start()
+            h.complete()
+            h.assertTerminal("FAILED", "Snippet or test changed during execution")
+            h.assertExecutions(ExecutionResponse(true, emptyList(), emptyList()))
+        }
+    }
+
+    @Test fun progressiveDeletedTestBecomesFailureNotTestResult() {
+        val missing = org.springframework.web.server.ResponseStatusException(
+            org.springframework.http.HttpStatus.NOT_FOUND, "Test not found",
+        )
+        ProgressiveHarness(completionFailure = missing).use { h ->
+            h.start()
+            h.complete()
+            h.assertTerminal("FAILED", "Snippet or test changed during execution")
+            h.assertExecutions(ExecutionResponse(true, emptyList(), emptyList()))
+        }
     }
 
     private fun jwtPlaceholder(): Jwt = Jwt.withTokenValue("placeholder").header("alg", "none").subject("owner").build()
@@ -457,7 +869,7 @@ class InteractiveExecutionGatewayTests {
             } finally { finished.countDown() }
         }.`when`(gateway).authorizeAndLoad(Mockito.anyString(), Mockito.eq(id) ?: id,
             Mockito.any<() -> Boolean>() ?: { true })
-        val handler = InteractiveExecutionWebSocketHandler(gateway, client, upstream.mapper, 1, 1, 1, 10_000, 5_000, 10_000)
+        val handler = InteractiveExecutionWebSocketHandler(gateway, client, upstream.mapper, 1, 1, 1, 10_000, 5_000, 10_000, progressive)
         val first = mockBrowser("first")
         try {
             handler.afterConnectionEstablished(first)
@@ -509,7 +921,7 @@ class InteractiveExecutionGatewayTests {
             if (payload.contains("TIMED_OUT")) terminalDelivered.countDown()
             null
         }.`when`(browserSocket).sendMessage(Mockito.any(TextMessage::class.java) ?: TextMessage(""))
-        val handler = InteractiveExecutionWebSocketHandler(gateway, client, upstream.mapper, 2, 1, 2, 1500, 5000, 1000)
+        val handler = InteractiveExecutionWebSocketHandler(gateway, client, upstream.mapper, 2, 1, 2, 1500, 5000, 1000, progressive)
         val outputThread = Thread {
             listener.get(5, TimeUnit.SECONDS).onText(downstream, """{"type":"OUTPUT","text":"first"}""", true)
         }.apply { isDaemon = true }
@@ -563,11 +975,12 @@ class InteractiveExecutionGatewayTests {
 
     class UpstreamHandler(val mapper: ObjectMapper) : TextWebSocketHandler() {
         val starts = LinkedBlockingQueue<String>()
+        val inputs = LinkedBlockingQueue<String>()
         val apiKeys = LinkedBlockingQueue<String>()
         val closed = LinkedBlockingQueue<String>()
         @Volatile var lastStart = ""
         @Volatile var mode = "normal"
-        fun reset() { starts.clear(); apiKeys.clear(); closed.clear(); lastStart=""; mode="normal" }
+        fun reset() { starts.clear(); inputs.clear(); apiKeys.clear(); closed.clear(); lastStart=""; mode="normal" }
         override fun afterConnectionEstablished(session: WebSocketSession) {
             apiKeys.put(session.handshakeHeaders.getFirst("X-API-Key") ?: "")
         }
@@ -586,10 +999,13 @@ class InteractiveExecutionGatewayTests {
                         }
                     }
                 }
-                "INPUT" -> if (node.path("requestId").longValue() == 1L) {
-                    session.sendMessage(TextMessage("""{"type":"OUTPUT","text":"next"}"""))
-                    session.sendMessage(TextMessage("""{"type":"INPUT_REQUIRED","text":"Again?","requestId":2}"""))
-                } else session.sendMessage(TextMessage("""{"type":"COMPLETED"}"""))
+                "INPUT" -> {
+                    inputs.put(message.payload)
+                    if (node.path("requestId").longValue() == 1L) {
+                        session.sendMessage(TextMessage("""{"type":"OUTPUT","text":"next"}"""))
+                        session.sendMessage(TextMessage("""{"type":"INPUT_REQUIRED","text":"Again?","requestId":2}"""))
+                    } else session.sendMessage(TextMessage("""{"type":"COMPLETED"}"""))
+                }
                 "CANCEL" -> session.sendMessage(TextMessage("""{"type":"CANCELLED"}"""))
             }
         }

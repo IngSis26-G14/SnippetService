@@ -2,6 +2,11 @@ package com.snippetsearcher.snippet.websocket
 
 import com.snippetsearcher.snippet.client.PrintScriptInteractiveClient
 import com.snippetsearcher.snippet.service.InteractiveExecutionGatewayService
+import com.snippetsearcher.snippet.service.PreparedProgressiveTest
+import com.snippetsearcher.snippet.service.ProgressiveTestExecutionService
+import com.snippetsearcher.snippet.dto.validation.ExecutionResponse
+import com.snippetsearcher.snippet.dto.validation.ValidationError
+import org.springframework.web.server.ResponseStatusException
 import jakarta.annotation.PreDestroy
 import org.apache.tomcat.websocket.Constants
 import org.springframework.beans.factory.annotation.Value
@@ -38,6 +43,7 @@ class InteractiveExecutionWebSocketHandler(
     @Value("\${app.execution.gateway.start-timeout-ms:10000}") private val startTimeoutMs: Long,
     @Value("\${app.execution.gateway.upstream-connect-timeout-ms:5000}") private val connectTimeoutMs: Long,
     @Value("\${app.execution.gateway.max-duration-ms:300000}") private val maxDurationMs: Long,
+    private val progressive: ProgressiveTestExecutionService,
 ) : TextWebSocketHandler() {
     init {
         require(maxConnections in 1..256 && maxPerUser in 1..maxConnections)
@@ -50,6 +56,14 @@ class InteractiveExecutionWebSocketHandler(
 
     // All mutable connection state and admission counters are protected by gate.
     // Neither gate nor any state transition holds a lock during network I/O.
+    private class TestRun(val prepared: PreparedProgressiveTest) {
+        val outputs = mutableListOf<String>()
+        var nextInput = 0
+        var lastRequestId = 0L
+        var outputCharacters = 0L
+        var startedAt = 0L
+    }
+
     private class Connection(val socket: WebSocketSession) {
         var phase = Phase.WAITING
         var work = 0
@@ -59,6 +73,9 @@ class InteractiveExecutionWebSocketHandler(
         var deadline: ScheduledFuture<*>? = null
         var pendingRequestId: Long? = null
         var cancelRequested = false
+        var testRun: TestRun? = null
+        var tokenExpiry: Instant? = null
+        var executionDeadlineNanos = 0L
         val browserWriteLock = Any()
         val downstreamWriteLock = Any()
     }
@@ -81,11 +98,27 @@ class InteractiveExecutionWebSocketHandler(
 
     private fun isActive(c: Connection): Boolean = synchronized(gate) { c.phase != Phase.CLOSING }
 
-    private inner class InitTask(val c: Connection, val token: String, val id: UUID) : Runnable {
+    private inner class InitTask(val c: Connection, val token: String, val id: UUID, val testId: UUID?) : Runnable {
         private val finished = AtomicBoolean()
         override fun run() {
-            try { initialize(c, token, id) }
+            try { initialize(c, token, id, testId) }
             catch (_: Exception) { fail(c, "Execution unavailable") }
+            finally { discard() }
+        }
+        fun discard() { if (finished.compareAndSet(false, true)) finishWork(c) }
+    }
+
+    // No synchronous upstream send on a JDK WebSocket listener thread. Demand resumes
+    // only after the stored input has been sent. Capacity remains held until work exits.
+    private inner class AutoInputTask(
+        val c: Connection, val socket: WebSocket, val requestId: Long, val value: String,
+    ) : Runnable {
+        private val finished = AtomicBoolean()
+        override fun run() {
+            try {
+                sendDownstream(c, mapOf("type" to "INPUT", "requestId" to requestId, "value" to value))
+                if (isActive(c)) socket.request(1)
+            } catch (_: Exception) { fail(c, "Execution connection failed") }
             finally { discard() }
         }
         fun discard() { if (finished.compareAndSet(false, true)) finishWork(c) }
@@ -129,17 +162,21 @@ class InteractiveExecutionWebSocketHandler(
             val node = mapper.readTree(message.payload)
             if (!node.isObject || !node.path("type").isTextual) throw IllegalArgumentException()
             when (node.path("type").asText()) {
-                "START" -> {
+                "START", "START_TEST" -> {
                     if (!node.path("accessToken").isTextual || !node.path("snippetId").isTextual)
                         throw IllegalArgumentException()
                     val token = node.path("accessToken").asText()
                     val id = UUID.fromString(node.path("snippetId").asText())
+                    val testId = if (node.path("type").asText() == "START_TEST") {
+                        require(node.path("testId").isTextual)
+                        UUID.fromString(node.path("testId").asText())
+                    } else null
                     if (token.isBlank() || token.length > 8_192) throw IllegalArgumentException()
                     synchronized(gate) {
                         if (c.phase != Phase.WAITING) throw IllegalArgumentException()
                         c.phase = Phase.INITIALIZING
                         c.work++
-                        val task = InitTask(c, token, id)
+                        val task = InitTask(c, token, id, testId)
                         try { workers.execute(task) }
                         catch (_: RuntimeException) {
                             task.discard()
@@ -155,7 +192,7 @@ class InteractiveExecutionWebSocketHandler(
                         value.asText().length > 4_096 || value.asText().any { it == '\n' || it == '\r' })
                         throw IllegalArgumentException()
                     synchronized(gate) {
-                        if (c.phase != Phase.READY || c.cancelRequested || c.pendingRequestId != requestId)
+                        if (c.phase != Phase.READY || c.cancelRequested || c.testRun != null || c.pendingRequestId != requestId)
                             throw IllegalArgumentException()
                         c.pendingRequestId = null
                     }
@@ -165,6 +202,11 @@ class InteractiveExecutionWebSocketHandler(
                     synchronized(gate) {
                         if (c.phase != Phase.READY || c.cancelRequested) throw IllegalArgumentException()
                         c.cancelRequested = true
+                        if (c.testRun != null) {
+                            // Cancellation selects the terminal state before persistence can start.
+                            // Aborting the internal socket also cancels its interpreter session.
+                            closeLocked(c, event("CANCELLED", "Execution cancelled"))
+                        }
                     }
                     sendDownstream(c, mapOf("type" to "CANCEL"))
                 }
@@ -174,9 +216,12 @@ class InteractiveExecutionWebSocketHandler(
         finally { finishWork(c) }
     }
 
-    private fun initialize(c: Connection, token: String, id: UUID) {
+    private fun initialize(c: Connection, token: String, id: UUID, testId: UUID?) {
         if (!isActive(c)) return
-        val (jwt, source) = gateway.authorizeAndLoad(token, id) { isActive(c) && c.socket.isOpen }
+        val connected = { isActive(c) && c.socket.isOpen }
+        val prepared = testId?.let { progressive.prepare(token, id, it, connected) }
+        val (jwt, source) = if (prepared == null) gateway.authorizeAndLoad(token, id, connected)
+            else prepared.first to prepared.second.source
         val expiry = jwt.expiresAt ?: throw IllegalArgumentException()
         if (!expiry.isAfter(Instant.now())) { fail(c, "Authentication expired"); return }
         val admitted = synchronized(gate) {
@@ -186,6 +231,8 @@ class InteractiveExecutionWebSocketHandler(
                 users[source.userId] = (users[source.userId] ?: 0) + 1
                 unauthenticated--
                 c.user = source.userId
+                c.testRun = prepared?.second?.let { TestRun(it) }
+                c.tokenExpiry = expiry
                 true
             }
         }
@@ -222,11 +269,15 @@ class InteractiveExecutionWebSocketHandler(
                     false
                 } else {
                     c.deadline?.cancel(false)
+                    val duration = minOf(maxDurationMs, remaining)
+                    val now = System.nanoTime()
+                    c.executionDeadlineNanos = now + TimeUnit.MILLISECONDS.toNanos(duration)
+                    c.testRun?.startedAt = now
                     c.deadline = timers.schedule({
                         synchronized(gate) {
                             if (c.phase == Phase.READY) closeLocked(c, event("TIMED_OUT", "Execution timed out"))
                         }
-                    }, minOf(maxDurationMs, remaining), TimeUnit.MILLISECONDS)
+                    }, duration, TimeUnit.MILLISECONDS)
                     c.phase = Phase.READY
                     true
                 }
@@ -266,21 +317,89 @@ class InteractiveExecutionWebSocketHandler(
                     val node = mapper.readTree(payload)
                     if (!node.isObject || !node.path("type").isTextual) throw IllegalArgumentException()
                     when (node.path("type").asText()) {
-                        "OUTPUT" -> sendBrowser(c, payload)
-                        "INPUT_REQUIRED" -> {
-                            val request = node.path("requestId")
-                            val id = if (request.isIntegralNumber) request.asText().toLongOrNull() else null
-                            if (id == null || id <= 0) throw IllegalArgumentException()
+                        "OUTPUT" -> {
                             synchronized(gate) {
-                                if (c.phase == Phase.READY) {
-                                    if (c.pendingRequestId != null) throw IllegalArgumentException()
-                                    c.pendingRequestId = id
+                                if (c.phase != Phase.READY) return null
+                                c.testRun?.let { run ->
+                                    require(node.path("text").isTextual)
+                                    val text = node.path("text").asText()
+                                    require(run.outputs.size < 1_000 && run.outputCharacters + text.length <= 100_000)
+                                    run.outputs.add(text)
+                                    run.outputCharacters += text.length
                                 }
                             }
                             sendBrowser(c, payload)
                         }
+                        "INPUT_REQUIRED" -> {
+                            val request = node.path("requestId")
+                            val id = if (request.isIntegralNumber) request.asText().toLongOrNull() else null
+                            if (id == null || id <= 0) throw IllegalArgumentException()
+                            val automatic = synchronized(gate) {
+                                if (c.phase != Phase.READY) return null
+                                val run = c.testRun
+                                if (run != null) {
+                                    require(id > run.lastRequestId)
+                                    run.lastRequestId = id
+                                    val value = run.prepared.test.input.getOrNull(run.nextInput)
+                                    if (value == null) {
+                                        selectTestResultLocked(c, run, false, listOf(
+                                            ValidationError("The program requires additional input", null, null, "runtime"),
+                                        ))
+                                    } else if (value.length > 4_096 || value.any { it == '\n' || it == '\r' }) {
+                                        // Never silently change a stored input to fit the wire protocol.
+                                        closeLocked(c, event("FAILED", "Stored input cannot be streamed"))
+                                    } else {
+                                        run.nextInput++
+                                        c.work++
+                                        val task = AutoInputTask(c, webSocket, id, value)
+                                        try { workers.execute(task) }
+                                        catch (_: RuntimeException) {
+                                            task.discard()
+                                            closeLocked(c, event("FAILED", "Execution unavailable"))
+                                        }
+                                    }
+                                    true
+                                } else {
+                                    if (c.pendingRequestId != null) throw IllegalArgumentException()
+                                    c.pendingRequestId = id
+                                    false
+                                }
+                            }
+                            // The input task owns the next demand; never forward test prompts
+                            // to the browser, and never request the next frame twice.
+                            if (automatic) return null
+                            sendBrowser(c, payload)
+                        }
                         "COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT" -> {
-                            synchronized(gate) { closeLocked(c, payload) }
+                            val type = node.path("type").asText()
+                            val run = synchronized(gate) { c.testRun }
+                            if (run != null && type in setOf("COMPLETED", "FAILED")) {
+                                val errorsNode = node.path("errors")
+                                val errors: List<ValidationError> = if (errorsNode.isArray) {
+                                    require(errorsNode.size() <= 100)
+
+                                    (0 until errorsNode.size()).map { index ->
+                                        mapper.readValue(
+                                            errorsNode.get(index).toString(),
+                                            ValidationError::class.java
+                                        )
+                                    }
+                                } else {
+                                    require(errorsNode.isMissingNode)
+                                    emptyList()
+                                }
+                                synchronized(gate) {
+                                    if (type == "COMPLETED") {
+                                        require(errors.isEmpty())
+                                        selectTestResultLocked(c, run, true, errors)
+                                    } else if (errors.isNotEmpty()) {
+                                        selectTestResultLocked(c, run, false, errors)
+                                    } else {
+                                        // A generic engine/transport/resource failure is not a completed test.
+                                        closeLocked(c, payload)
+                                    }
+                                }
+                            } else synchronized(gate) { closeLocked(c, payload) }
                         }
                         else -> throw IllegalArgumentException()
                     }
@@ -295,6 +414,31 @@ class InteractiveExecutionWebSocketHandler(
             return null
         }
         override fun onError(webSocket: WebSocket, error: Throwable) { fail(c, "Execution connection failed") }
+    }
+
+    // Caller holds gate. Selecting CLOSING is the linearization point: cancellation,
+    // disconnect or deadline that wins first cannot later produce a test result.
+    // A selected result is committed once, even if delivery to the browser subsequently fails.
+    private fun selectTestResultLocked(c: Connection, run: TestRun, success: Boolean, errors: List<ValidationError>) {
+        if (c.phase != Phase.READY || c.testRun !== run || c.cancelRequested) return
+        if (!c.socket.isOpen) { closeLocked(c, null); return }
+        if (c.tokenExpiry?.isAfter(Instant.now()) != true ||
+            System.nanoTime() - c.executionDeadlineNanos >= 0) {
+            closeLocked(c, event("TIMED_OUT", "Execution timed out"))
+            return
+        }
+        val execution = ExecutionResponse(success, run.outputs.toList(), errors.toList())
+        val duration = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - run.startedAt)
+        closeLocked(c, null) {
+            try {
+                val result = progressive.complete(run.prepared, execution, duration)
+                mapper.writeValueAsString(mapOf("type" to "TEST_RESULT", "result" to result))
+            } catch (ex: ResponseStatusException) {
+                if (ex.statusCode.value() in setOf(404, 409))
+                    event("FAILED", "Snippet or test changed during execution")
+                else event("FAILED", "Test result unavailable")
+            } catch (_: Exception) { event("FAILED", "Test result unavailable") }
+        }
     }
 
     private fun sendBrowser(c: Connection, payload: String) {
@@ -314,26 +458,28 @@ class InteractiveExecutionWebSocketHandler(
     // Called only with gate held. The executor cannot be saturated: there is at most one
     // close task per admitted connection, and all those connections retain their capacity.
     // shutdown() stops admissions and queues all closures before shutting down closers.
-    private fun closeLocked(c: Connection, terminalPayload: String?) {
+    private fun closeLocked(c: Connection, terminalPayload: String?, completion: (() -> String)? = null) {
         if (c.phase == Phase.CLOSING) return
         c.phase = Phase.CLOSING
         c.pendingRequestId = null
         c.deadline?.cancel(false)
         c.deadline = null
         c.work++
-        closers.execute { closeTransport(c, terminalPayload) }
+        closers.execute { closeTransport(c, terminalPayload, completion) }
     }
 
-    private fun closeTransport(c: Connection, terminalPayload: String?) {
+    private fun closeTransport(c: Connection, terminalPayload: String?, completion: (() -> String)?) {
         try {
             val (handshake, downstream) = synchronized(gate) {
                 (c.handshake to c.downstream).also { c.handshake = null; c.downstream = null }
             }
             runCatching { handshake?.cancel(true) }
             runCatching { downstream?.abort() }
+            // No DB operation under gate or a network lock. Capacity stays reserved.
+            val payload = completion?.invoke() ?: terminalPayload
             synchronized(c.browserWriteLock) {
-                if (terminalPayload != null && c.socket.isOpen) {
-                    runCatching { c.socket.sendMessage(TextMessage(terminalPayload)) }
+                if (payload != null && c.socket.isOpen) {
+                    runCatching { c.socket.sendMessage(TextMessage(payload)) }
                 }
                 runCatching { if (c.socket.isOpen) c.socket.close() }
             }
@@ -365,7 +511,12 @@ class InteractiveExecutionWebSocketHandler(
             connections.values.toList().forEach { closeLocked(it, null) }
         }
         timers.shutdownNow()
-        workers.shutdownNow().forEach { (it as? InitTask)?.discard() }
+        workers.shutdownNow().forEach {
+            when (it) {
+                is InitTask -> it.discard()
+                is AutoInputTask -> it.discard()
+            }
+        }
         // Do not discard queued closures: every queued task owns a capacity registration.
         closers.shutdown()
         try { closers.awaitTermination(12, TimeUnit.SECONDS) }
