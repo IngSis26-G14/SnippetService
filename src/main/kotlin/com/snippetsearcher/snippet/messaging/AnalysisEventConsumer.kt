@@ -5,6 +5,7 @@ import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty
 import org.springframework.data.redis.connection.stream.Consumer
+import org.springframework.data.redis.connection.stream.MapRecord
 import org.springframework.data.redis.connection.stream.ReadOffset
 import org.springframework.data.redis.connection.stream.StreamOffset
 import org.springframework.data.redis.connection.stream.StreamReadOptions
@@ -21,6 +22,7 @@ import java.util.UUID
 class AnalysisEventConsumer(
 
     private val redisTemplate: StringRedisTemplate,
+
     private val eventProcessor: AnalysisEventProcessor,
 
     @Value("\${app.redis.streams.analysis}")
@@ -32,9 +34,7 @@ class AnalysisEventConsumer(
     ) {
 
     private val logger =
-        LoggerFactory.getLogger(
-            AnalysisEventConsumer::class.java
-        )
+        LoggerFactory.getLogger(javaClass)
 
     private val consumerName =
         "snippet-worker-${UUID.randomUUID()}"
@@ -63,11 +63,11 @@ class AnalysisEventConsumer(
                 ),
             )
 
-        } catch (exception: Exception) {
+        } catch (failure: Exception) {
 
             logger.error(
                 "Could not read analysis stream",
-                exception,
+                failure,
             )
 
             return
@@ -75,13 +75,37 @@ class AnalysisEventConsumer(
 
         records.orEmpty().forEach { record ->
 
-            try {
+            processRecord(record)
+        }
+    }
 
-                val fields = record.value
+    // Shared message-processing entry point.
+    // V10 can reuse this for recovered pending messages.
 
-                val event = AnalysisEvent.fromFields(fields)
+    fun processRecord(
+        record: MapRecord<String, String, String>,
+    ) {
 
-                eventProcessor.process(event)
+        try {
+
+            // 1. Deserialize the logical event.
+
+            val event = AnalysisEvent.fromFields(
+                record.value,
+            )
+
+            // 2. Execute the durable processing workflow.
+
+            val outcome = eventProcessor.process(
+                event,
+            )
+
+            // 3. Acknowledge only durable terminal outcomes.
+
+            if (outcome.acknowledge) {
+
+                val operations =
+                    redisTemplate.opsForStream<String, String>()
 
                 operations.acknowledge(
                     streamName,
@@ -89,29 +113,33 @@ class AnalysisEventConsumer(
                     record.id,
                 )
 
-            } catch (exception: Exception) {
-
-                logger.error(
-                    "Failed to process record {}",
+                logger.info(
+                    "Acknowledged record {} for event {}: {}",
                     record.id.value,
-                    exception,
+                    event.eventId,
+                    outcome,
+                )
+
+            } else {
+
+                logger.warn(
+                    "Leaving record {} pending for event {}: {}",
+                    record.id.value,
+                    event.eventId,
+                    outcome,
                 )
             }
+
+        } catch (failure: Exception) {
+
+            // Deserialization failures, processing failures and
+            // failed acknowledgments remain recoverable.
+
+            logger.warn(
+                "Record {} remains unacknowledged: {}",
+                record.id.value,
+                failure.javaClass.simpleName,
+            )
         }
-    }
-
-    private fun process(
-        event: AnalysisEvent,
-    ) {
-
-        logger.info(
-            "Received analysis event: eventId={}, type={}, snippetId={}",
-            event.eventId,
-            event.type,
-            event.snippetId,
-        )
-
-        // Actual operation will be implemented
-        // in the next milestone.
     }
 }

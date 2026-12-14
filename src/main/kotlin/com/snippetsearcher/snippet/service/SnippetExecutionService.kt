@@ -11,14 +11,21 @@ import org.springframework.stereotype.Service
 import org.springframework.web.server.ResponseStatusException
 import java.util.UUID
 
+data class RevisionedExecution(
+    val sourceRevision: UUID,
+    val response: ExecutionResponse,
+)
+
 @Service
 class SnippetExecutionService(
     private val authServiceClient: AuthServiceClient,
     private val snippetRepository: SnippetRepository,
     private val assetServiceClient: AssetServiceClient,
-    private val lifecycle: com.snippetsearcher.snippet.service.OwnershipLifecycle,
+    private val lifecycle: OwnershipLifecycle,
     private val printScriptServiceClient: PrintScriptServiceClient,
 ) {
+
+    // Preserve the existing public execution contract.
 
     fun executeSnippet(
         snippetId: UUID,
@@ -26,38 +33,58 @@ class SnippetExecutionService(
         jwt: Jwt,
     ): ExecutionResponse {
 
-        // 1. Verify READ permission
+        return executeWithRevision(
+            snippetId,
+            inputs,
+            jwt,
+        ).response
+    }
+
+    // Execute a specific source snapshot and return its revision.
+
+    fun executeWithRevision(
+        snippetId: UUID,
+        inputs: List<String>,
+        jwt: Jwt,
+    ): RevisionedExecution {
+
         lifecycle.requireActive(snippetId)
+
         val permission = authServiceClient.getPermission(
             snippetId,
             jwt,
         )
 
         if (!permission.canRead) {
+
             throw ResponseStatusException(
                 HttpStatus.FORBIDDEN,
-                "You do not have permission to execute this snippet"
+                "You do not have permission to execute this snippet",
             )
         }
 
-        // 2. Retrieve snippet metadata
         val snippet = snippetRepository
             .findByIdWithLanguage(snippetId)
             ?: throw ResponseStatusException(
                 HttpStatus.NOT_FOUND,
-                "Snippet not found"
+                "Snippet not found",
             )
 
-        // 3. Retrieve stored source code
+        val sourceRevision = snippet.sourceRevision
+
         val content = assetServiceClient.getAsset(
-            snippet.assetKey
+            snippet.assetKey,
         )
 
-        // 4. Execute the program
-        return printScriptServiceClient.execute(
+        val execution = printScriptServiceClient.execute(
             content = content,
             version = snippet.version,
             inputs = inputs,
+        )
+
+        return RevisionedExecution(
+            sourceRevision = sourceRevision,
+            response = execution,
         )
     }
 }
