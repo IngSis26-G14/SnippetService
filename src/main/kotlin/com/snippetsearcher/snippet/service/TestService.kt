@@ -17,7 +17,7 @@ class TestService(
     private val authServiceClient: AuthServiceClient,
     private val snippetRepository: SnippetRepository,
     private val testPersistenceService: TestPersistenceService,
-    private val lifecycle: com.snippetsearcher.snippet.service.OwnershipLifecycle,
+    private val lifecycle: OwnershipLifecycle,
     private val snippetExecutionService: SnippetExecutionService,
 ) {
 
@@ -27,11 +27,7 @@ class TestService(
         jwt: Jwt,
     ): TestResponseDto {
 
-        requireAccess(
-            snippetId,
-            jwt,
-            write = true,
-        )
+        requireAccess(snippetId, jwt, write = true)
 
         return testPersistenceService.createTest(
             snippetId,
@@ -47,7 +43,7 @@ class TestService(
         requireAccess(snippetId, jwt)
 
         return testPersistenceService.listTests(
-            snippetId
+            snippetId,
         )
     }
 
@@ -72,11 +68,7 @@ class TestService(
         jwt: Jwt,
     ): TestResponseDto {
 
-        requireAccess(
-            snippetId,
-            jwt,
-            write = true,
-        )
+        requireAccess(snippetId, jwt, write = true)
 
         return testPersistenceService.updateTest(
             snippetId,
@@ -91,11 +83,7 @@ class TestService(
         jwt: Jwt,
     ) {
 
-        requireAccess(
-            snippetId,
-            jwt,
-            write = true,
-        )
+        requireAccess(snippetId, jwt, write = true)
 
         testPersistenceService.deleteTest(
             snippetId,
@@ -109,49 +97,55 @@ class TestService(
         jwt: Jwt,
     ): TestRunResponse {
 
-        // 1. Verify permission
+        // 1. Verify access.
+
         requireAccess(snippetId, jwt)
 
-        // 2. Retrieve a snapshot of the test definition
+        // 2. Capture the test definition.
+
         val test = testPersistenceService.getTest(
             snippetId,
             testId,
         )
 
-        // 3. Start measuring execution duration
+        // 3. Execute and capture the actual source revision.
+
         val startTime = System.nanoTime()
 
-        // 4. Execute the existing snippet
-        val execution =
-            snippetExecutionService.executeSnippet(
+        val revisionedExecution =
+            snippetExecutionService.executeWithRevision(
                 snippetId = snippetId,
                 inputs = test.input,
                 jwt = jwt,
             )
 
-        // 5. Calculate duration
-        val durationMs =
-            TimeUnit.NANOSECONDS.toMillis(
-                System.nanoTime() - startTime
-            )
+        val execution = revisionedExecution.response
 
-        // 6. Determine whether the test passed
+        val durationMs = TimeUnit.NANOSECONDS.toMillis(
+            System.nanoTime() - startTime,
+        )
+
+        // 4. Determine whether the test passed.
+
         val passed =
             execution.success &&
                     execution.output == test.output
 
-        // 7. Persist the execution result
-        val logId =
-            testPersistenceService.recordExecution(
-                snippetId = snippetId,
-                testId = testId,
-                executedTest = test,
-                execution = execution,
-                passed = passed,
-                durationMs = durationMs,
-            )
+        // 5. Persist only if the source and test still match.
 
-        // 8. Return the result
+        val logId = testPersistenceService.recordExecution(
+            snippetId = snippetId,
+            testId = testId,
+            expectedSourceRevision =
+                revisionedExecution.sourceRevision,
+            executedTest = test,
+            execution = execution,
+            passed = passed,
+            durationMs = durationMs,
+        )
+
+        // 6. Preserve the existing HTTP response.
+
         return TestRunResponse(
             testId = testId,
             status = if (passed) "passed" else "failed",
@@ -170,11 +164,11 @@ class TestService(
     ) {
 
         lifecycle.requireActive(snippetId)
-        val permission =
-            authServiceClient.getPermission(
-                snippetId,
-                jwt,
-            )
+
+        val permission = authServiceClient.getPermission(
+            snippetId,
+            jwt,
+        )
 
         val allowed = if (write) {
             permission.canWrite
@@ -183,16 +177,18 @@ class TestService(
         }
 
         if (!allowed) {
+
             throw ResponseStatusException(
                 HttpStatus.FORBIDDEN,
-                "Insufficient snippet permissions"
+                "Insufficient snippet permissions",
             )
         }
 
         if (!snippetRepository.existsById(snippetId)) {
+
             throw ResponseStatusException(
                 HttpStatus.NOT_FOUND,
-                "Snippet not found"
+                "Snippet not found",
             )
         }
     }
