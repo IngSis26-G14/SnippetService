@@ -164,6 +164,7 @@ class AnalysisProcessingRepository(
                 attempts = attempts + 1,
                 updated_at = clock_timestamp()
             WHERE event_id = ?
+              AND attempts < ?
               AND (
                   state = 'PENDING'
                   OR (
@@ -177,6 +178,7 @@ class AnalysisProcessingRepository(
             token,
             leaseMillis,
             event.eventId,
+            maxAttempts,
         ).singleOrNull()
 
         return if (attempts == null) {

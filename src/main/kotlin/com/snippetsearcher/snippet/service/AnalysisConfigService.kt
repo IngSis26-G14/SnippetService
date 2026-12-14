@@ -1,6 +1,7 @@
 package com.snippetsearcher.snippet.service
 
 import com.snippetsearcher.snippet.dto.rules.AnalysisConfigRequest
+import com.snippetsearcher.snippet.events.AnalysisEventType
 import com.snippetsearcher.snippet.models.FormatConfig
 import com.snippetsearcher.snippet.models.LintConfig
 import com.snippetsearcher.snippet.repository.FormatConfigRepository
@@ -21,6 +22,7 @@ class AnalysisConfigService(
     private val lintConfigRepository: LintConfigRepository,
     private val objectMapper: ObjectMapper,
     private val rulesValidator: AnalysisRulesValidator,
+    private val producer: AnalysisEventProducer,
 ) {
 
     // Existing HTTP operations
@@ -67,6 +69,12 @@ class AnalysisConfigService(
                 objectMapper.writeValueAsString(request.rules)
 
             config.revision = UUID.randomUUID()
+
+            producer.enqueueConfigChange(
+                ownerId = userId,
+                type = AnalysisEventType.FORMAT,
+                configRevision = config.revision,
+            )
         }
 
         return request
@@ -88,9 +96,34 @@ class AnalysisConfigService(
                 objectMapper.writeValueAsString(request.rules)
 
             config.revision = UUID.randomUUID()
+
+            producer.enqueueConfigChange(
+                ownerId = userId,
+                type = AnalysisEventType.LINT,
+                configRevision = config.revision,
+            )
         }
 
         return request
+    }
+
+    // Lock both configurations before lifecycle and snippet writes.
+    // Always use FORMAT -> LINT ordering.
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    fun lockProducerRevisions(
+        ownerId: String,
+    ): ProducerRevisions? {
+
+        if (!producer.enabled) return null
+
+        val format = lockFormatConfig(ownerId)
+        val lint = lockLintConfig(ownerId)
+
+        return ProducerRevisions(
+            formatRevision = format.revision,
+            lintRevision = lint.revision,
+        )
     }
 
     // Configuration snapshots
