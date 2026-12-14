@@ -12,6 +12,7 @@ import java.util.UUID
 class AnalysisPersistenceService(
     private val snippetRepository: SnippetRepository,
     private val logService: LogService,
+    private val configService: AnalysisConfigService,
 ) {
 
     @Transactional
@@ -20,15 +21,33 @@ class AnalysisPersistenceService(
         expectedRevision: UUID,
         formattedCode: String,
         rulesApplied: String,
+        configSnapshot: AnalysisConfigSnapshot,
     ) {
 
-        val snippet = snippetRepository.lockSourceRevision(snippetId, expectedRevision)
-            ?: throw ResponseStatusException(HttpStatus.CONFLICT, "Snippet changed during formatting")
+        require(
+            configSnapshot.kind == AnalysisConfigKind.FORMAT
+        ) {
+            "Expected a formatting configuration"
+        }
 
+        // 1. Lock and verify configuration revision
+        configService.requireCurrent(configSnapshot)
+
+        // 2. Lock and verify source revision
+        val snippet = snippetRepository.lockSourceRevision(
+            snippetId,
+            expectedRevision,
+        ) ?: throw ResponseStatusException(
+            HttpStatus.CONFLICT,
+            "Snippet changed during formatting",
+        )
+
+        // 3. Persist the verified result
         logService.logFormatting(
             snippet = snippet,
             formattedCode = formattedCode,
             rulesApplied = rulesApplied,
+            configSnapshot = configSnapshot,
         )
     }
 
@@ -37,14 +56,32 @@ class AnalysisPersistenceService(
         snippetId: UUID,
         expectedRevision: UUID,
         violations: List<ValidationError>,
+        configSnapshot: AnalysisConfigSnapshot,
     ) {
 
-        val snippet = snippetRepository.lockSourceRevision(snippetId, expectedRevision)
-            ?: throw ResponseStatusException(HttpStatus.CONFLICT, "Snippet changed during linting")
+        require(
+            configSnapshot.kind == AnalysisConfigKind.LINT
+        ) {
+            "Expected a linting configuration"
+        }
 
+        // 1. Lock and verify configuration revision
+        configService.requireCurrent(configSnapshot)
+
+        // 2. Lock and verify source revision
+        val snippet = snippetRepository.lockSourceRevision(
+            snippetId,
+            expectedRevision,
+        ) ?: throw ResponseStatusException(
+            HttpStatus.CONFLICT,
+            "Snippet changed during linting",
+        )
+
+        // 3. Persist the verified result
         logService.logLinting(
             snippet = snippet,
             violations = violations,
+            configSnapshot = configSnapshot,
         )
     }
 }

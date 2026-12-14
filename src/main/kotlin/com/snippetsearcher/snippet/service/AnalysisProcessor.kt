@@ -25,7 +25,9 @@ class AnalysisProcessor(
     ): FormatResponse {
 
         val config =
-            configService.getFormatConfig(ownerId)
+            configService.getFormatSnapshot(ownerId)
+
+        val sourceRevision = snippet.sourceRevision
 
         val content =
             assetServiceClient.getAsset(snippet.assetKey)
@@ -41,17 +43,17 @@ class AnalysisProcessor(
             val formattedCode = result.formattedCode
                 ?: throw ResponseStatusException(
                     HttpStatus.BAD_GATEWAY,
-                    "Missing formatted source code"
+                    "Missing formatted source code",
                 )
 
             persistenceService.saveFormatting(
                 snippetId = snippet.id,
-                expectedRevision = snippet.sourceRevision,
+                expectedRevision = sourceRevision,
                 formattedCode = formattedCode,
-                rulesApplied =
-                    objectMapper.writeValueAsString(
-                        config.rules
-                    ),
+                rulesApplied = objectMapper.writeValueAsString(
+                    config.rules
+                ),
+                configSnapshot = config,
             )
         }
 
@@ -64,7 +66,9 @@ class AnalysisProcessor(
     ): LintResponse {
 
         val config =
-            configService.getLintConfig(ownerId)
+            configService.getLintSnapshot(ownerId)
+
+        val sourceRevision = snippet.sourceRevision
 
         val content =
             assetServiceClient.getAsset(snippet.assetKey)
@@ -83,14 +87,15 @@ class AnalysisProcessor(
             ) {
                 throw ResponseStatusException(
                     HttpStatus.BAD_GATEWAY,
-                    "Inconsistent linting response"
+                    "Inconsistent linting response",
                 )
             }
 
             persistenceService.saveLinting(
                 snippetId = snippet.id,
-                expectedRevision = snippet.sourceRevision,
+                expectedRevision = sourceRevision,
                 violations = result.violations,
+                configSnapshot = config,
             )
         }
 

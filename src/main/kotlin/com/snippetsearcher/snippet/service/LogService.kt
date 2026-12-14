@@ -94,19 +94,25 @@ class LogService(
         snippet: Snippet,
         formattedCode: String,
         rulesApplied: String,
+        configSnapshot: AnalysisConfigSnapshot,
     ): Log {
+
         val tag =
             tagRepository.findByName("format")
-                ?: throw IllegalStateException("Tag 'format' not found. Please seed the database.")
+                ?: throw IllegalStateException(
+                    "Tag 'format' not found. Please seed the database."
+                )
 
-        val log =
-            Log(
-                id = UUID.randomUUID(),
-                tag = tag,
-                snippet = snippet,
-                test = null,
-                date = LocalDateTime.now(),
-            )
+        val log = Log(
+            id = UUID.randomUUID(),
+            tag = tag,
+            snippet = snippet,
+            test = null,
+            date = LocalDateTime.now(),
+            sourceRevision = snippet.sourceRevision,
+            configRevision = configSnapshot.revision,
+            configOwnerId = configSnapshot.ownerId,
+        )
 
         val savedLog = logRepository.save(log)
 
@@ -317,6 +323,7 @@ class LogService(
     fun logLinting(
         snippet: Snippet,
         violations: List<ValidationError>,
+        configSnapshot: AnalysisConfigSnapshot,
     ): Log {
 
         val tag =
@@ -331,6 +338,9 @@ class LogService(
             snippet = snippet,
             test = null,
             date = LocalDateTime.now(),
+            sourceRevision = snippet.sourceRevision,
+            configRevision = configSnapshot.revision,
+            configOwnerId = configSnapshot.ownerId,
         )
 
         val savedLog = logRepository.save(log)
@@ -341,11 +351,7 @@ class LogService(
             "invalid"
         }
 
-        saveData(
-            savedLog,
-            "status",
-            status,
-        )
+        saveData(savedLog, "status", status)
 
         violations.forEachIndexed { index, error ->
 

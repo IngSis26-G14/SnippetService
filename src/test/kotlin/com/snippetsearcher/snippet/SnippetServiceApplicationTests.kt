@@ -37,6 +37,9 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
+import com.snippetsearcher.snippet.service.AnalysisConfigService
+import com.snippetsearcher.snippet.dto.rules.AnalysisConfigRequest
+import tools.jackson.databind.node.JsonNodeFactory
 
 @Testcontainers
 @SpringBootTest(properties = [
@@ -56,6 +59,7 @@ class SnippetServiceApplicationTests {
     @Autowired lateinit var service: SnippetService
     @Autowired lateinit var analysis: AnalysisPersistenceService
     @Autowired lateinit var logs: LogService
+    @Autowired lateinit var configs: AnalysisConfigService
     @MockitoBean lateinit var auth: AuthServiceClient
     @MockitoBean lateinit var engine: PrintScriptServiceClient
     @MockitoSpyBean lateinit var assets: AssetServiceClient
@@ -94,8 +98,23 @@ class SnippetServiceApplicationTests {
         assertEquals("original", assets.getAsset(original.assetKey))
         Mockito.verify(auth).registerSnippet(id, jwt)
         allowOwner(id)
-        analysis.saveFormatting(id, original.sourceRevision, "formatted", "{}")
-        analysis.saveLinting(id, original.sourceRevision, emptyList())
+        val formatSnapshot = configs.getFormatSnapshot("owner")
+        val lintSnapshot = configs.getLintSnapshot("owner")
+
+        analysis.saveFormatting(
+            id,
+            original.sourceRevision,
+            "formatted",
+            "{}",
+            formatSnapshot,
+        )
+
+        analysis.saveLinting(
+            id,
+            original.sourceRevision,
+            emptyList(),
+            lintSnapshot,
+        )
 
         val results = Executors.newFixedThreadPool(2).use { pool ->
             listOf("first", "second").map { content ->
@@ -118,13 +137,56 @@ class SnippetServiceApplicationTests {
         assertEquals(3, bytes.size)
 
         val stale = assertFailsWith<ResponseStatusException> {
-            analysis.saveFormatting(id, original.sourceRevision, "late", "{}")
+            analysis.saveFormatting(
+                id,
+                original.sourceRevision,
+                "late",
+                "{}",
+                formatSnapshot,
+            )
         }
         assertEquals(HttpStatus.CONFLICT, stale.statusCode)
         assertNull(logs.getFormattedVersion(id))
         assertEquals("pending", logs.getLatestLintStatus(id).status)
-        analysis.saveFormatting(id, current.sourceRevision, "current", "{}")
+        analysis.saveFormatting(
+            id,
+            current.sourceRevision,
+            "current",
+            "{}",
+            formatSnapshot,
+        )
         assertEquals("current", logs.getFormattedVersion(id))
+        val newRules = AnalysisConfigRequest(
+            rules = mapOf(
+                "enforce-spacing-around-equals" to
+                        JsonNodeFactory.instance.booleanNode(true)
+            )
+        )
+
+        configs.updateFormatConfig("owner", newRules)
+
+        val newSnapshot = configs.getFormatSnapshot("owner")
+
+        assertNotEquals(
+            formatSnapshot.revision,
+            newSnapshot.revision,
+        )
+
+        val staleConfig = assertFailsWith<ResponseStatusException> {
+
+            analysis.saveFormatting(
+                id,
+                current.sourceRevision,
+                "outdated formatting",
+                "{}",
+                formatSnapshot,
+            )
+        }
+
+        assertEquals(
+            HttpStatus.CONFLICT,
+            staleConfig.statusCode,
+        )
     }
 
     private fun allowOwner(id: UUID) {
