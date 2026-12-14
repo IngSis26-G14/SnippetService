@@ -20,6 +20,8 @@ import com.snippetsearcher.snippet.dto.SnippetContentDto
 import com.snippetsearcher.snippet.dto.paginatedsnippets.PaginatedSnippetsResponse
 import com.snippetsearcher.snippet.dto.paginatedsnippets.SnippetResponse
 import org.springframework.data.domain.PageRequest
+import org.springframework.data.domain.Pageable
+import com.snippetsearcher.snippet.dto.snippets.SnippetPermissionInformation
 import org.springframework.data.domain.Sort
 import com.snippetsearcher.snippet.dto.SnippetUIUpdateRequest
 
@@ -211,7 +213,7 @@ class SnippetService(
         }
 
         if (sortBy !in setOf(
-                "name", "createdAt", "updatedAt", "language"
+                "name", "createdAt", "updatedAt", "language", "compliance"
             )
         ) {
             throw ResponseStatusException(
@@ -259,6 +261,12 @@ class SnippetService(
 
                 ownership.requireOwnerId()
             }
+
+        // Compliance sorting must happen before pagination, using the same status for
+        // filtering, sorting and the response. Only authorized ACTIVE snippets are considered.
+        if (sortBy == "compliance") {
+            return listByCompliance(permissionMap, name, language, compliance, page, pageSize, direction == "asc")
+        }
 
         // 4. Filter according to lint compliance
         val snippetIds = logService.getSnippetIdsByCompliance(
@@ -339,52 +347,110 @@ class SnippetService(
         )
     }
 
+    private fun listByCompliance(
+        permissions: Map<UUID, SnippetPermissionInformation>,
+        name: String?,
+        language: String?,
+        compliance: String,
+        page: Int,
+        pageSize: Int,
+        ascending: Boolean,
+    ): PaginatedSnippetsResponse {
+        if (permissions.isEmpty()) return PaginatedSnippetsResponse(page, pageSize, 0, emptyList())
+        // Stable tie order: newest first, then UUID. Filter by name and language in SQL.
+        val candidates = snippetRepository.findFilteredSnippets(
+            snippetIds = permissions.keys.toList(),
+            name = name?.takeIf { it.isNotBlank() },
+            language = language?.takeIf { it.isNotBlank() },
+            pageable = Pageable.unpaged(Sort.by(Sort.Direction.DESC, "createdAt").and(Sort.by("id"))),
+        ).content
+        val matching = candidates.mapNotNull { snippet ->
+            val ownership = permissions.getValue(snippet.id)
+            val status = logService.getLatestLintStatus(
+                snippetId = snippet.id,
+                ownerId = ownership.requireOwnerId(),
+                sourceRevision = snippet.sourceRevision,
+            ).status
+            if (compliance != "all" && compliance != status) null
+            else SnippetResponse(
+                id = snippet.id,
+                name = snippet.name,
+                description = snippet.description,
+                language = snippet.language.name,
+                extension = "ps",
+                version = snippet.version,
+                createdAt = snippet.createdAt.toString(),
+                author = ownership.ownerName ?: ownership.ownerEmail ?: ownership.ownerId ?: "Unknown",
+                compliance = status,
+            )
+        }
+        val ordered = ComplianceOrder.sort(matching, ascending) { it.compliance }
+        // Calculate with Long: page * pageSize can overflow an Int for a large valid page.
+        val offset = page.toLong() * pageSize
+        val items = if (offset >= ordered.size.toLong()) emptyList()
+            else ordered.drop(offset.toInt()).take(pageSize)
+        return PaginatedSnippetsResponse(page, pageSize, ordered.size.toLong(), items)
+    }
+
+    /** Partial update. External calls prepare an immutable revision before the local transaction. */
     fun updateSnippet(
         snippetId: UUID,
         request: SnippetUIUpdateRequest,
         jwt: Jwt,
     ) {
-
-        // 1. Verify write permission
+        val metadata = SnippetMetadataUpdate.from(request)
         lifecycle.requireActive(snippetId)
-        val permission = authServiceClient.getPermission(
-            snippetId,
-            jwt,
-        )
-
+        val permission = authServiceClient.getPermission(snippetId, jwt)
         if (!permission.canWrite) {
-            throw ResponseStatusException(
-                HttpStatus.FORBIDDEN,
-                "You do not have permission to modify this snippet"
-            )
+            throw ResponseStatusException(HttpStatus.FORBIDDEN, "You do not have permission to modify this snippet")
         }
 
-        // 2. Retrieve existing snippet
-        val snippet = snippetRepository
-            .findByIdWithLanguage(snippetId)
-            ?: throw ResponseStatusException(
-                HttpStatus.NOT_FOUND,
-                "Snippet not found"
-            )
+        val snippet = snippetRepository.findByIdWithLanguage(snippetId)
+            ?: throw ResponseStatusException(HttpStatus.NOT_FOUND, "Snippet not found")
 
-        // 3. Validate the new source code
-        val validation = printScriptServiceClient.validate(
-            content = request.content,
-            version = snippet.version,
-        )
+        val targetLanguage = metadata.languageName?.let { name ->
+            // This service currently routes all execution/analysis to PrintScriptService.
+            if (name != "PrintScript") {
+                throw ResponseStatusException(HttpStatus.BAD_REQUEST, "Unsupported programming language")
+            }
+            languageRepository.findByName(name)
+                ?: throw ResponseStatusException(HttpStatus.BAD_REQUEST, "Unsupported programming language")
+        } ?: snippet.language
+        val targetVersion = metadata.version ?: snippet.version
 
+        val changesExecution = request.content != null || targetLanguage.id != snippet.language.id ||
+            targetVersion != snippet.version
+
+        if (!changesExecution) {
+            if (metadata.hasDisplayChanges) {
+                snippetPersistenceService.updateMetadata(snippetId, snippet.sourceRevision, metadata)
+            }
+            return
+        }
+
+        if (targetLanguage.name != "PrintScript" || targetVersion !in setOf("1.0", "1.1")) {
+            throw ResponseStatusException(HttpStatus.BAD_REQUEST, "Unsupported language or version")
+        }
+        // A version-only change must validate the existing immutable source with the new version.
+        val content = request.content ?: assetServiceClient.getAsset(snippet.assetKey)
+        val validation = printScriptServiceClient.validate(content = content, version = targetVersion)
         if (!validation.valid) {
-            throw SnippetValidationException(
-                "Invalid PrintScript source code",
-                validation.errors,
-            )
+            throw SnippetValidationException("Invalid PrintScript source code", validation.errors)
         }
 
         val revision = UUID.randomUUID()
         val key = assetServiceClient.revisionKey(revision)
-        assetServiceClient.storeAsset(key, request.content)
+        assetServiceClient.storeAsset(key, content)
+        // Never remove uploaded bytes on an ambiguous commit failure. The old pointer remains valid
+        // on rollback, and an unreferenced immutable asset can be collected separately.
         snippetPersistenceService.replaceSource(
-            snippetId, snippet.sourceRevision, revision, assetServiceClient.codeUrl(key),
+            snippetId = snippetId,
+            expectedRevision = snippet.sourceRevision,
+            newRevision = revision,
+            codeUrl = assetServiceClient.codeUrl(key),
+            metadata = metadata,
+            languageId = targetLanguage.id,
+            version = targetVersion,
         )
     }
 

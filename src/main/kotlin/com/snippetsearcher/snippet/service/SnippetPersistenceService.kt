@@ -22,6 +22,9 @@ class SnippetPersistenceService(
         expectedRevision: UUID,
         newRevision: UUID,
         codeUrl: String,
+        metadata: SnippetMetadataUpdate? = null,
+        languageId: UUID? = null,
+        version: String? = null,
     ) {
 
         // Resolve the trusted owner before acquiring locks.
@@ -37,12 +40,21 @@ class SnippetPersistenceService(
         val updatedRows = jdbcTemplate.update(
             """
             UPDATE snippet
-            SET updated_at = ?, source_revision = ?, code_url = ?
+            SET updated_at = ?, source_revision = ?, code_url = ?,
+                name = COALESCE(?, name),
+                description = CASE WHEN ? THEN ? ELSE description END,
+                language_id = COALESCE(?, language_id),
+                version = COALESCE(?, version)
             WHERE id = ? AND source_revision = ?
             """.trimIndent(),
             LocalDateTime.now(),
             newRevision,
             codeUrl,
+            metadata?.name,
+            metadata?.descriptionChanged == true,
+            metadata?.description,
+            languageId,
+            version,
             snippetId,
             expectedRevision,
         )
@@ -75,6 +87,32 @@ class SnippetPersistenceService(
                 sourceRevision = newRevision,
                 revisions = revisions,
             )
+        }
+    }
+
+    /** Display-only changes retain the source revision, analysis logs and outbox. */
+    @Transactional
+    fun updateMetadata(snippetId: UUID, expectedRevision: UUID, metadata: SnippetMetadataUpdate) {
+        if (!metadata.hasDisplayChanges) return
+        // No configuration lock is needed: this operation does not alter analysis inputs.
+        lifecycle.lockActive(snippetId)
+        val updatedRows = jdbcTemplate.update(
+            """
+            UPDATE snippet
+            SET name = COALESCE(?, name),
+                description = CASE WHEN ? THEN ? ELSE description END,
+                updated_at = ?
+            WHERE id = ? AND source_revision = ?
+            """.trimIndent(),
+            metadata.name,
+            metadata.descriptionChanged,
+            metadata.description,
+            LocalDateTime.now(),
+            snippetId,
+            expectedRevision,
+        )
+        if (updatedRows != 1) {
+            throw ResponseStatusException(HttpStatus.CONFLICT, "Snippet source changed or was deleted")
         }
     }
 

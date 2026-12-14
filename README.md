@@ -422,3 +422,27 @@ The internal HTTP client's handshake cancellation is best-effort; a late socket 
 by the completion/onOpen path. Transport write and close deadlines depend on the configured
 Tomcat implementation. Limits are per replica, not distributed. Live Auth0 and production
 reverse-proxy/TLS behavior remain to be verified. The gateway stays disabled by default.
+
+## Complete snippet updates and compliance ordering (US 2, 4, 5)
+
+`PUT /snippets/{id}` accepts optional `content`, `name`, `description`,
+`languageName`, and `version` fields. At least one must be provided; omitted/null
+fields retain their value and a blank description clears it. The existing
+WRITE permission and ACTIVE lifecycle checks apply. Only PrintScript 1.0/1.1
+are supported. Content, language or version changes are validated against the
+target version and produce an immutable source revision. Metadata, source
+pointer, invalidation of obsolete analysis results and automatic outbox events
+commit in one database transaction. Display-only edits preserve the revision
+and do not enqueue analysis. Failed database writes can leave unreferenced
+immutable assets; the previous committed source remains available.
+
+`GET /snippets?sortBy=compliance&direction=asc` orders valid, pending, invalid;
+`desc` reverses those ranks. Unknown statuses always follow known statuses.
+Ties use creation time descending and then UUID ascending. Scope, name,
+language and compliance filters apply before pagination. Status is computed
+from the current source and owner's lint configuration revision and reused
+for filtering, ranking and response. The compliance path loads the authorized
+matching metadata and performs per-snippet status reads and in-memory sorting;
+it is not optimized for very large collections and concurrent analysis updates
+can change the ordering between requests. No asset contents are loaded.
+
