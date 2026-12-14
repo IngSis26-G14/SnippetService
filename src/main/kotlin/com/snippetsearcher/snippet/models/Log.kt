@@ -10,6 +10,7 @@ import jakarta.persistence.OneToMany
 import jakarta.persistence.Table
 import java.time.LocalDateTime
 import java.util.UUID
+import jakarta.persistence.Column
 
 @Entity
 @Table(name = "Log")
@@ -28,6 +29,14 @@ class Log(
     val date: LocalDateTime,
     @OneToMany(mappedBy = "log", cascade = [CascadeType.REMOVE], orphanRemoval = true)
     val dataEntries: Set<Data> = emptySet(),
+    @Column(name = "source_revision")
+    val sourceRevision: UUID? = null,
+
+    @Column(name = "config_revision")
+    val configRevision: UUID? = null,
+
+    @Column(name = "config_owner_id")
+    val configOwnerId: String? = null,
 ) {
     override fun hashCode(): Int = id.hashCode()
 

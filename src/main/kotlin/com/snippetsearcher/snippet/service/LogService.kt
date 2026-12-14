@@ -3,7 +3,6 @@ package com.snippetsearcher.snippet.service
 import com.snippetsearcher.snippet.dto.log.LintStatus
 import com.snippetsearcher.snippet.dto.log.LogDto
 import com.snippetsearcher.snippet.dto.log.TestExecutionResult
-import com.snippetsearcher.snippet.dto.validation.LintResultDTO
 import com.snippetsearcher.snippet.dto.validation.ValidationError
 import com.snippetsearcher.snippet.models.Data
 import com.snippetsearcher.snippet.models.Log
@@ -15,6 +14,7 @@ import com.snippetsearcher.snippet.repository.TagRepository
 import org.springframework.stereotype.Service
 import java.time.LocalDateTime
 import java.util.UUID
+import org.springframework.transaction.annotation.Isolation
 import org.springframework.transaction.annotation.Transactional
 
 @Service
@@ -56,57 +56,31 @@ class LogService(
         return savedLog
     }
 
-    // Resultado del linting de un snippet
-    fun logLinting(
-        snippet: Snippet,
-        result: LintResultDTO,
-    ): Log {
-        val tag =
-            tagRepository.findByName("lint")
-                ?: throw IllegalStateException("Tag 'lint' not found. Please seed the database.")
-
-        val log =
-            Log(
-                id = UUID.randomUUID(),
-                tag = tag,
-                snippet = snippet,
-                test = null,
-                date = LocalDateTime.now(),
-            )
-
-        val savedLog = logRepository.save(log)
-
-        val status = if (result.errors.isEmpty()) "valid" else "invalid"
-        saveData(savedLog, "status", status)
-
-        result.errors.forEachIndexed { index, error ->
-            saveData(savedLog, "error_${index}_message", error.message)
-            saveData(savedLog, "error_${index}_type", error.type)
-            error.segment?.let { saveData(savedLog, "error_${index}_segment", it.toString()) }
-        }
-
-        return savedLog
-    }
-
     // Resultado del formateo de un snippet
     @Transactional
     fun logFormatting(
         snippet: Snippet,
         formattedCode: String,
         rulesApplied: String,
+        configSnapshot: AnalysisConfigSnapshot,
     ): Log {
+
         val tag =
             tagRepository.findByName("format")
-                ?: throw IllegalStateException("Tag 'format' not found. Please seed the database.")
+                ?: throw IllegalStateException(
+                    "Tag 'format' not found. Please seed the database."
+                )
 
-        val log =
-            Log(
-                id = UUID.randomUUID(),
-                tag = tag,
-                snippet = snippet,
-                test = null,
-                date = LocalDateTime.now(),
-            )
+        val log = Log(
+            id = UUID.randomUUID(),
+            tag = tag,
+            snippet = snippet,
+            test = null,
+            date = LocalDateTime.now(),
+            sourceRevision = snippet.sourceRevision,
+            configRevision = configSnapshot.revision,
+            configOwnerId = configSnapshot.ownerId,
+        )
 
         val savedLog = logRepository.save(log)
 
@@ -178,12 +152,21 @@ class LogService(
         return savedLog
     }
 
-    // Traer el último estado de linting de un snippet
-    fun getLatestLintStatus(snippetId: UUID): LintStatus {
-        val latestLog =
-            logRepository.findFirstBySnippetIdAndTagNameOrderByDateDesc(snippetId, "lint")
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    fun getLatestLintStatus(
+        snippetId: UUID,
+        ownerId: String,
+        sourceRevision: UUID? = null,
+    ): LintStatus {
+
+        val latestLog = logRepository.findCurrentLintLog(
+            snippetId,
+            ownerId,
+            sourceRevision,
+        )
 
         if (latestLog == null) {
+
             return LintStatus(
                 snippetId = snippetId,
                 status = "pending",
@@ -192,10 +175,14 @@ class LogService(
             )
         }
 
-        val dataEntries = dataRepository.findByLogId(latestLog.id)
-        val dataMap = dataEntries.associate { it.name to it.data }
+        val dataEntries =
+            dataRepository.findByLogId(latestLog.id)
+
+        val dataMap =
+            dataEntries.associate { it.name to it.data }
 
         val status = dataMap["status"] ?: "pending"
+
         val errors = parseErrorsFromData(dataMap)
 
         return LintStatus(
@@ -206,14 +193,25 @@ class LogService(
         )
     }
 
-    // Traer la versión formateada de un snippet
-    fun getFormattedVersion(snippetId: UUID): String? {
-        val latestLog =
-            logRepository.findFirstBySnippetIdAndTagNameOrderByDateDesc(snippetId, "format")
-                ?: return null
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    fun getFormattedVersion(
+        snippetId: UUID,
+        ownerId: String,
+        sourceRevision: UUID? = null,
+    ): String? {
 
-        val dataEntries = dataRepository.findByLogId(latestLog.id)
-        return dataEntries.find { it.name == "formatted_code" }?.data
+        val latestLog = logRepository.findCurrentFormatLog(
+            snippetId,
+            ownerId,
+            sourceRevision,
+        ) ?: return null
+
+        val dataEntries =
+            dataRepository.findByLogId(latestLog.id)
+
+        return dataEntries
+            .find { it.name == "formatted_code" }
+            ?.data
     }
 
     // Traer el historial de ejecuciones de tests para un test específico
@@ -299,24 +297,35 @@ class LogService(
         return errors
     }
 
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     fun getSnippetIdsByCompliance(
-        snippetIds: List<UUID>,
+        ownersBySnippetId: Map<UUID, String>,
         compliance: String,
     ): List<UUID> {
+
         if (compliance == "all") {
-            return snippetIds
+
+            return ownersBySnippetId.keys.toList()
         }
 
-        return snippetIds.filter { snippetId ->
-            val lintStatus = getLatestLintStatus(snippetId)
-            lintStatus.status == compliance
-        }
+        return ownersBySnippetId.entries
+            .filter { (snippetId, ownerId) ->
+
+                val lintStatus = getLatestLintStatus(
+                    snippetId,
+                    ownerId,
+                )
+
+                lintStatus.status == compliance
+            }
+            .map { it.key }
     }
 
     @Transactional
     fun logLinting(
         snippet: Snippet,
         violations: List<ValidationError>,
+        configSnapshot: AnalysisConfigSnapshot,
     ): Log {
 
         val tag =
@@ -331,6 +340,9 @@ class LogService(
             snippet = snippet,
             test = null,
             date = LocalDateTime.now(),
+            sourceRevision = snippet.sourceRevision,
+            configRevision = configSnapshot.revision,
+            configOwnerId = configSnapshot.ownerId,
         )
 
         val savedLog = logRepository.save(log)
@@ -341,11 +353,7 @@ class LogService(
             "invalid"
         }
 
-        saveData(
-            savedLog,
-            "status",
-            status,
-        )
+        saveData(savedLog, "status", status)
 
         violations.forEachIndexed { index, error ->
 

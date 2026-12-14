@@ -71,10 +71,20 @@ class SnippetAnalysisService(
         jwt: Jwt,
     ): LintStatus {
 
-        requireAccess(snippetId, jwt)
+        val snippet = requireAccess(
+            snippetId,
+            jwt,
+        )
+
+        val ownerId = resolveOwnerId(
+            snippetId,
+            jwt,
+        )
 
         return logService.getLatestLintStatus(
-            snippetId
+            snippetId = snippet.id,
+            ownerId = ownerId,
+            sourceRevision = snippet.sourceRevision,
         )
     }
 
@@ -84,28 +94,40 @@ class SnippetAnalysisService(
         jwt: Jwt,
     ): String {
 
-        val snippet = requireAccess(snippetId, jwt)
+        val snippet = requireAccess(
+            snippetId,
+            jwt,
+        )
 
         return when (variant) {
 
             "original" -> {
 
-                assetServiceClient.getAsset(snippet.assetKey)
+                assetServiceClient.getAsset(
+                    snippet.assetKey
+                )
             }
 
             "formatted" -> {
 
+                val ownerId = resolveOwnerId(
+                    snippetId,
+                    jwt,
+                )
+
                 logService.getFormattedVersion(
-                    snippetId
+                    snippetId = snippet.id,
+                    ownerId = ownerId,
+                    sourceRevision = snippet.sourceRevision,
                 ) ?: throw ResponseStatusException(
                     HttpStatus.NOT_FOUND,
-                    "Formatted version not available"
+                    "Current formatted version not available",
                 )
             }
 
             else -> throw ResponseStatusException(
                 HttpStatus.BAD_REQUEST,
-                "Invalid download variant"
+                "Invalid download variant",
             )
         }
     }
@@ -141,5 +163,22 @@ class SnippetAnalysisService(
                 HttpStatus.NOT_FOUND,
                 "Snippet not found"
             )
+    }
+
+    private fun resolveOwnerId(
+        snippetId: UUID,
+        jwt: Jwt,
+    ): String {
+
+        val ownership = authServiceClient
+            .getAccessibleSnippets(jwt)
+            .firstOrNull {
+                it.snippetId == snippetId
+            } ?: throw ResponseStatusException(
+            HttpStatus.BAD_GATEWAY,
+            "Missing snippet permission information",
+        )
+
+        return ownership.requireOwnerId()
     }
 }

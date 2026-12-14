@@ -32,6 +32,24 @@ class AnalysisRulesValidator {
         "enforce-spacing-around-equals",
     )
 
+    private val format11 = setOf("if-brace-same-line", "if-brace-below-line", "indent-inside-if")
+    private val lint11 = setOf("mandatory-variable-or-literal-in-readInput")
+    private val mandatory = setOf("mandatory-single-space-separation", "mandatory-space-surrounding-operations",
+        "mandatory-line-break-after-statement", "if-brace-same-line")
+
+    fun effectiveFormatRules(version: String, rules: Map<String, JsonNode>) =
+        selectRules(version, rules, format11).also(::validateFormat)
+
+    fun effectiveLintRules(version: String, rules: Map<String, JsonNode>) =
+        selectRules(version, rules, lint11).also(::validateLint)
+
+    private fun selectRules(version: String, rules: Map<String, JsonNode>, exclusive: Set<String>) =
+        when (version) {
+            "1.0" -> rules - exclusive
+            "1.1" -> rules.toMap()
+            else -> throw ResponseStatusException(HttpStatus.BAD_REQUEST, "Unsupported PrintScript version: $version")
+        }
+
     fun validateFormat(
         rules: Map<String, JsonNode>,
     ) {
@@ -41,6 +59,9 @@ class AnalysisRulesValidator {
             when (name) {
 
                 in booleanFormatRules -> {
+                    if (name in mandatory && value.isBoolean && !value.asBoolean()) {
+                        throw ResponseStatusException(HttpStatus.BAD_REQUEST, "Cannot disable mandatory rule: $name")
+                    }
                     if (!value.isBoolean) {
                         invalidRule(name)
                     }
@@ -50,7 +71,8 @@ class AnalysisRulesValidator {
                     if (
                         !value.isIntegralNumber ||
                         !value.canConvertToInt() ||
-                        value.asInt() !in 0..20
+                        value.asInt() !in 0..20 ||
+                        (name != "indent-inside-if" && value.asInt() > 2)
                     ) {
                         invalidRule(name)
                     }
@@ -60,11 +82,10 @@ class AnalysisRulesValidator {
             }
         }
 
-        rejectConflict(
-            rules,
-            "enforce-spacing-around-equals",
-            "enforce-no-spacing-around-equals",
-        )
+        val around = rules["enforce-spacing-around-equals"]
+        if (around != null && around == rules["enforce-no-spacing-around-equals"]) {
+            throw ResponseStatusException(HttpStatus.BAD_REQUEST, "Equals-spacing rules must be complementary")
+        }
 
         rejectConflict(
             rules,

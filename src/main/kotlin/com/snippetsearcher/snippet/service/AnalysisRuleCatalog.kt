@@ -105,8 +105,8 @@ object AnalysisRuleCatalog {
 
     /**
      * Accepts only whole numbers that fit in an Int (JSON integers or numeric strings). Decimals
-     * such as 4.8 are rejected instead of truncated; the allowed range (0..20) is then enforced by
-     * [AnalysisRulesValidator].
+     * such as 4.8 are rejected instead of truncated. [AnalysisRulesValidator] then accepts
+     * 0..2 for println line breaks and 0..20 for indentation.
      */
     private fun toInt(rule: RuleConfigRequest): Int {
         val whole: Long? = when (val value = rule.value) {

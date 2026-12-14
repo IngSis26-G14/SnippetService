@@ -12,6 +12,12 @@ import com.snippetsearcher.snippet.service.AnalysisPersistenceService
 import com.snippetsearcher.snippet.service.LogService
 import com.snippetsearcher.snippet.service.SnippetAnalysisService
 import com.snippetsearcher.snippet.service.SnippetService
+import com.snippetsearcher.snippet.service.AnalysisProcessor
+import com.snippetsearcher.snippet.controller.FormatPreviewController
+import com.snippetsearcher.snippet.dto.FormatPreviewRequest
+import com.snippetsearcher.snippet.dto.validation.FormatResponse
+import com.snippetsearcher.snippet.dto.validation.LintResponse
+import org.springframework.jdbc.core.JdbcTemplate
 import org.flywaydb.core.Flyway
 import org.junit.jupiter.api.Test
 import org.mockito.Mockito
@@ -37,6 +43,10 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
+import com.snippetsearcher.snippet.service.AnalysisConfigService
+import com.snippetsearcher.snippet.dto.rules.AnalysisConfigRequest
+import tools.jackson.databind.node.JsonNodeFactory
+import com.snippetsearcher.snippet.dto.snippets.SnippetPermissionInformation
 
 @Testcontainers
 @SpringBootTest(properties = [
@@ -56,6 +66,7 @@ class SnippetServiceApplicationTests {
     @Autowired lateinit var service: SnippetService
     @Autowired lateinit var analysis: AnalysisPersistenceService
     @Autowired lateinit var logs: LogService
+    @Autowired lateinit var configs: AnalysisConfigService
     @MockitoBean lateinit var auth: AuthServiceClient
     @MockitoBean lateinit var engine: PrintScriptServiceClient
     @MockitoSpyBean lateinit var assets: AssetServiceClient
@@ -94,8 +105,23 @@ class SnippetServiceApplicationTests {
         assertEquals("original", assets.getAsset(original.assetKey))
         Mockito.verify(auth).registerSnippet(id, jwt)
         allowOwner(id)
-        analysis.saveFormatting(id, original.sourceRevision, "formatted", "{}")
-        analysis.saveLinting(id, original.sourceRevision, emptyList())
+        val formatSnapshot = configs.getFormatSnapshot("owner")
+        val lintSnapshot = configs.getLintSnapshot("owner")
+
+        analysis.saveFormatting(
+            id,
+            original.sourceRevision,
+            "formatted",
+            "{}",
+            formatSnapshot,
+        )
+
+        analysis.saveLinting(
+            id,
+            original.sourceRevision,
+            emptyList(),
+            lintSnapshot,
+        )
 
         val results = Executors.newFixedThreadPool(2).use { pool ->
             listOf("first", "second").map { content ->
@@ -118,13 +144,233 @@ class SnippetServiceApplicationTests {
         assertEquals(3, bytes.size)
 
         val stale = assertFailsWith<ResponseStatusException> {
-            analysis.saveFormatting(id, original.sourceRevision, "late", "{}")
+            analysis.saveFormatting(
+                id,
+                original.sourceRevision,
+                "late",
+                "{}",
+                formatSnapshot,
+            )
         }
         assertEquals(HttpStatus.CONFLICT, stale.statusCode)
-        assertNull(logs.getFormattedVersion(id))
-        assertEquals("pending", logs.getLatestLintStatus(id).status)
-        analysis.saveFormatting(id, current.sourceRevision, "current", "{}")
-        assertEquals("current", logs.getFormattedVersion(id))
+        assertNull(logs.getFormattedVersion(id, "owner"))
+        assertEquals("pending", logs.getLatestLintStatus(id, "owner").status)
+        analysis.saveFormatting(
+            id,
+            current.sourceRevision,
+            "current",
+            "{}",
+            formatSnapshot,
+        )
+        assertEquals("current", logs.getFormattedVersion(id, "owner"))
+        val newRules = AnalysisConfigRequest(
+            rules = mapOf(
+                "enforce-spacing-around-equals" to
+                        JsonNodeFactory.instance.booleanNode(true)
+            )
+        )
+
+        configs.updateFormatConfig("owner", newRules)
+
+        val newSnapshot = configs.getFormatSnapshot("owner")
+
+        assertNotEquals(
+            formatSnapshot.revision,
+            newSnapshot.revision,
+        )
+
+        val staleConfig = assertFailsWith<ResponseStatusException> {
+
+            analysis.saveFormatting(
+                id,
+                current.sourceRevision,
+                "outdated formatting",
+                "{}",
+                formatSnapshot,
+            )
+        }
+
+        assertEquals(
+            HttpStatus.CONFLICT,
+            staleConfig.statusCode,
+        )
+
+        // Previous formatting is no longer current
+        assertNull(
+            logs.getFormattedVersion(id, "owner")
+        )
+
+// Persist formatting using the new revision
+        analysis.saveFormatting(
+            id,
+            current.sourceRevision,
+            "fresh formatting",
+            """{"enforce-spacing-around-equals":true}""",
+            newSnapshot,
+        )
+
+// New formatting is now available
+        assertEquals(
+            "fresh formatting",
+            logs.getFormattedVersion(id, "owner"),
+        )
+
+// Saving the same configuration preserves its revision
+        configs.updateFormatConfig("owner", newRules)
+
+        assertEquals(
+            newSnapshot.revision,
+            configs.getFormatSnapshot("owner").revision,
+        )
+
+        val currentLintSnapshot =
+            configs.getLintSnapshot("owner")
+
+        analysis.saveLinting(
+            id,
+            current.sourceRevision,
+            emptyList(),
+            currentLintSnapshot,
+        )
+
+        assertEquals(
+            "valid",
+            logs.getLatestLintStatus(id, "owner").status,
+        )
+
+        val newLintRules = AnalysisConfigRequest(
+            rules = mapOf(
+                "identifier_format" to
+                        JsonNodeFactory.instance.stringNode(
+                            "snake case"
+                        )
+            )
+        )
+
+        configs.updateLintConfig(
+            "owner",
+            newLintRules,
+        )
+
+        assertEquals(
+            "pending",
+            logs.getLatestLintStatus(id, "owner").status,
+        )
+
+// Changing lint rules does not invalidate formatting
+        assertEquals(
+            "fresh formatting",
+            logs.getFormattedVersion(id, "owner"),
+        )
+
+        val readerJwt = Jwt.withTokenValue("reader-token")
+            .header("alg", "test")
+            .subject("reader")
+            .build()
+
+        Mockito.`when`(
+            auth.getPermission(id, readerJwt)
+        ).thenReturn(
+            PermissionCheckResponse(
+                id,
+                "reader",
+                "READ",
+                true,
+                false,
+                false,
+            )
+        )
+
+        Mockito.`when`(
+            auth.getAccessibleSnippets(readerJwt)
+        ).thenReturn(
+            listOf(
+                SnippetPermissionInformation(
+                    snippetId = id,
+                    ownerId = "owner",
+                    ownerEmail = null,
+                    ownerName = null,
+                    permission = "READ",
+                )
+            )
+        )
+
+        assertEquals(
+            "fresh formatting",
+            downloads.downloadSnippet(
+                id,
+                "formatted",
+                readerJwt,
+            ),
+        )
+
+        assertEquals(
+            "pending",
+            downloads.getLintStatus(
+                id,
+                readerJwt,
+            ).status,
+        )
+    }
+
+    @Autowired lateinit var jdbc: JdbcTemplate
+
+    @Autowired lateinit var processor: AnalysisProcessor
+    @Autowired lateinit var preview: FormatPreviewController
+
+    @Test
+    fun versionOneProcessingAndPreviewSendOnlyApplicableRules() {
+        val owner = "mixed-versions"
+        val snippet = snippets.findByIdWithLanguage(legacyId)!!
+        val enabled = JsonNodeFactory.instance.booleanNode(true)
+        configs.updateFormatConfig(owner, AnalysisConfigRequest(mapOf("if-brace-same-line" to enabled)))
+        configs.updateLintConfig(owner, AnalysisConfigRequest(mapOf("mandatory-variable-or-literal-in-readInput" to enabled)))
+        val formatted = FormatResponse(true, "formatted", emptyList())
+        val linted = LintResponse(true, true, emptyList(), emptyList())
+        Mockito.doReturn("stored").`when`(assets).getAsset(snippet.assetKey)
+        Mockito.`when`(engine.format("stored", "1.0", emptyMap())).thenReturn(formatted)
+        Mockito.`when`(engine.lint("stored", "1.0", emptyMap())).thenReturn(linted)
+        Mockito.`when`(engine.format("preview", "1.0", emptyMap())).thenReturn(formatted)
+        assertEquals(formatted, processor.format(snippet, owner))
+        assertEquals(linted, processor.lint(snippet, owner))
+        val human = Jwt.withTokenValue("test").header("alg", "test").subject(owner).claim("test/user", true).build()
+        assertEquals(formatted, preview.formatContent(FormatPreviewRequest("preview", "1.0"), human))
+        assertEquals("{}", jdbc.queryForObject("""
+            SELECT d.data FROM data d JOIN log l ON l.id=d.log_id
+            WHERE l.config_owner_id=? AND d.name='rules_applied'
+        """.trimIndent(), String::class.java, owner))
+    }
+
+    @Test
+    fun concurrentInitializationAndUpdates() {
+        val user = UUID.randomUUID().toString()
+        for ((table, snapshot) in listOf("format_config" to configs::getFormatSnapshot,
+                                         "lint_config" to configs::getLintSnapshot)) {
+            val initialized = race { snapshot(user) }
+            assertEquals(initialized.first(), initialized.last())
+            assertEquals(emptyMap(), initialized.first().rules)
+            assertEquals(1, jdbc.queryForObject("SELECT count(*) FROM $table WHERE user_id=?", Int::class.java, user))
+        }
+        val before = configs.getFormatSnapshot(user)
+        val requests = listOf(true, false).map {
+            AnalysisConfigRequest(mapOf("enforce-spacing-around-equals" to JsonNodeFactory.instance.booleanNode(it)))
+        }
+        race { index -> configs.updateFormatConfig(user, requests[index]) }
+        val committed = configs.getFormatSnapshot(user)
+        assertNotEquals(before.revision, committed.revision)
+        assertEquals(true, requests.any { it.rules == committed.rules })
+        configs.updateFormatConfig(user, AnalysisConfigRequest(committed.rules))
+        assertEquals(committed, configs.getFormatSnapshot(user))
+    }
+
+    private fun <T> race(action: (Int) -> T): List<T> {
+        val start = CyclicBarrier(2)
+        return Executors.newFixedThreadPool(2).use { pool ->
+            (0..1).map { index -> pool.submit<T> {
+                start.await(5, TimeUnit.SECONDS)
+                action(index)
+            } }.map { it.get(10, TimeUnit.SECONDS) }
+        }
     }
 
     private fun allowOwner(id: UUID) {
@@ -158,4 +404,6 @@ class SnippetServiceApplicationTests {
             registry.add("spring.datasource.password", postgres::getPassword)
         }
     }
+
+
 }
