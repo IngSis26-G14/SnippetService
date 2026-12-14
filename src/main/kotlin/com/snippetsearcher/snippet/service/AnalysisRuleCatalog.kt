@@ -5,6 +5,7 @@ import com.snippetsearcher.snippet.dto.rules.RuleConfigResponse
 import org.springframework.http.HttpStatus
 import org.springframework.web.server.ResponseStatusException
 import tools.jackson.databind.JsonNode
+import java.math.BigInteger
 import tools.jackson.databind.node.JsonNodeFactory
 
 enum class RuleKind { BOOLEAN, INTEGER, OPTION }
@@ -102,13 +103,27 @@ object AnalysisRuleCatalog {
         return config
     }
 
-    private fun toInt(rule: RuleConfigRequest): Int =
-        when (val value = rule.value) {
-            is Number -> value.toInt()
-            is String -> value.toIntOrNull()
-            else -> null
-        } ?: throw ResponseStatusException(
-            HttpStatus.BAD_REQUEST,
-            "Rule ${rule.name} requires an integer value",
-        )
+    /**
+     * Accepts only whole numbers that fit in an Int (JSON integers or numeric strings). Decimals
+     * such as 4.8 are rejected instead of truncated; the allowed range (0..20) is then enforced by
+     * [AnalysisRulesValidator].
+     */
+    private fun toInt(rule: RuleConfigRequest): Int {
+        val whole: Long? = when (val value = rule.value) {
+            is Int -> value.toLong()
+            is Long -> value
+            is Short -> value.toLong()
+            is Byte -> value.toLong()
+            is BigInteger -> if (value.bitLength() < Long.SIZE_BITS) value.toLong() else null
+            is String -> value.trim().toLongOrNull()
+            else -> null // Double, Float, BigDecimal, Boolean, null...
+        }
+        if (whole == null || whole !in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) {
+            throw ResponseStatusException(
+                HttpStatus.BAD_REQUEST,
+                "Rule ${rule.name} requires an integer value",
+            )
+        }
+        return whole.toInt()
+    }
 }

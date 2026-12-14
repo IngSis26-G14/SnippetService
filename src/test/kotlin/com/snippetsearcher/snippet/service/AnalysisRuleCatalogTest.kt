@@ -66,6 +66,54 @@ class AnalysisRuleCatalogTest {
     }
 
     @Test
+    fun `decimal values are rejected instead of truncated`() {
+        listOf<Any>(4.8, 4.0, 4.8f, java.math.BigDecimal("4.5"), "4.8").forEach { value ->
+            assertFailsWith<ResponseStatusException>("value $value") {
+                AnalysisRuleCatalog.toConfig(
+                    AnalysisRuleCatalog.formatRules,
+                    listOf(RuleConfigRequest("indent-inside-if", "indent-inside-if", true, value)),
+                )
+            }
+        }
+    }
+
+    @Test
+    fun `numbers that do not fit in an Int are rejected`() {
+        listOf<Any>(10_000_000_000L, java.math.BigInteger("99999999999999999999"), "10000000000").forEach { value ->
+            assertFailsWith<ResponseStatusException>("value $value") {
+                AnalysisRuleCatalog.toConfig(
+                    AnalysisRuleCatalog.formatRules,
+                    listOf(RuleConfigRequest("indent-inside-if", "indent-inside-if", true, value)),
+                )
+            }
+        }
+    }
+
+    @Test
+    fun `integers outside the allowed range are rejected by the validator`() {
+        listOf(21, -1).forEach { value ->
+            val config = AnalysisRuleCatalog.toConfig(
+                AnalysisRuleCatalog.formatRules,
+                listOf(RuleConfigRequest("indent-inside-if", "indent-inside-if", true, value)),
+            )
+            assertFailsWith<ResponseStatusException>("value $value") {
+                validator.validateFormat(config)
+            }
+        }
+    }
+
+    @Test
+    fun `whole numbers of any integral type are accepted`() {
+        listOf<Any>(2, 2L, 2.toShort(), java.math.BigInteger.TWO, " 2 ").forEach { value ->
+            val config = AnalysisRuleCatalog.toConfig(
+                AnalysisRuleCatalog.formatRules,
+                listOf(RuleConfigRequest("indent-inside-if", "indent-inside-if", true, value)),
+            )
+            assertEquals(2, config.getValue("indent-inside-if").asInt(), "value $value")
+        }
+    }
+
+    @Test
     fun `unknown rules and non integer values are rejected`() {
         assertFailsWith<ResponseStatusException> {
             AnalysisRuleCatalog.toConfig(
