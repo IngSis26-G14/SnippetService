@@ -30,6 +30,8 @@ enum class ProcessingOutcome(
     RETRYABLE(false),
 
     INVALID_PAYLOAD(false),
+
+    FAILED(false),
 }
 
 @Component
@@ -44,12 +46,19 @@ class AnalysisEventProcessor(
 
     @Value("\${app.analysis.processing.lease-ms:60000}")
     private val leaseMillis: Long,
+
+    @Value("\${app.analysis.processing.max-attempts:5}")
+    private val maxAttempts: Int = 5,
 ) {
 
     private val logger =
         LoggerFactory.getLogger(javaClass)
 
     init {
+
+        require(maxAttempts in 1..100) {
+            "Maximum processing attempts must be between 1 and 100"
+        }
 
         require(leaseMillis in 60_000..3_600_000) {
             "Analysis processing lease must be between 60 seconds and 1 hour"
@@ -91,6 +100,7 @@ class AnalysisEventProcessor(
             val result = processing.claim(
                 event,
                 leaseMillis,
+                maxAttempts,
             )
         ) {
 
@@ -105,6 +115,9 @@ class AnalysisEventProcessor(
 
             ClaimResult.InvalidPayload ->
                 ProcessingOutcome.INVALID_PAYLOAD
+
+            ClaimResult.Exhausted ->
+                ProcessingOutcome.FAILED
         }
     }
 
