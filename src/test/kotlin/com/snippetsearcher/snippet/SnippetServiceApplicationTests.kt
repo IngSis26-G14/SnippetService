@@ -884,6 +884,181 @@ class SnippetServiceApplicationTests {
         assertEquals(true, outbox.markPublished(retry))
     }
 
+    // V13C.3B: real PostgreSQL transactions; no mocked persistence or repositories.
+    @Autowired
+    lateinit var progressivePersistence: com.snippetsearcher.snippet.service.ProgressiveTestExecutionService
+
+    private fun withProgressivePersistenceFixture(
+        action: (com.snippetsearcher.snippet.service.PreparedProgressiveTest) -> Unit,
+    ) {
+        val snippetId = UUID.randomUUID()
+        val revision = UUID.randomUUID()
+        val content = "println(5);"
+        try {
+            // Seed only the source metadata and its active ownership. The test definition
+            // itself is created by the actual transactional TestPersistenceService.
+            TransactionTemplate(transactionManager).execute {
+                assertEquals(1, jdbc.update("""
+                    INSERT INTO snippet (id, name, code_url, source_revision, language_id, version, created_at, updated_at)
+                    SELECT ?, 'progressive persistence fixture', ?, ?, id, '1.1', now(), now()
+                    FROM language WHERE name = 'PrintScript'
+                """.trimIndent(), snippetId, "/v1/asset/snippets/$revision.ps", revision))
+                assertEquals(1, jdbc.update("""
+                    INSERT INTO snippet_ownership_lifecycle (snippet_id, owner_id, state)
+                    VALUES (?, 'owner', 'ACTIVE')
+                """.trimIndent(), snippetId))
+            }
+            val definition = testPersistence.createTest(
+                snippetId, TestCreateRequest("Addition", listOf("2", "3"), listOf("2", "5")),
+            )
+            val prepared = com.snippetsearcher.snippet.service.PreparedProgressiveTest(
+                snippetId,
+                com.snippetsearcher.snippet.service.InteractiveSource(content, "1.1", revision, "owner"),
+                definition,
+            )
+            action(prepared)
+        } finally {
+            // Scoped cleanup, in FK-safe order. The database belongs to Testcontainers.
+            TransactionTemplate(transactionManager).execute {
+                jdbc.update("DELETE FROM log WHERE snippet_id=? OR test_id IN (SELECT id FROM test WHERE snippet_id=?)", snippetId, snippetId)
+                jdbc.update("DELETE FROM test WHERE snippet_id=?", snippetId)
+                jdbc.update("DELETE FROM snippet WHERE id=?", snippetId)
+                jdbc.update("DELETE FROM snippet_ownership_lifecycle WHERE snippet_id=?", snippetId)
+            }
+        }
+    }
+
+    private fun progressiveExecution(outputs: List<String> = listOf("2", "5")) =
+        com.snippetsearcher.snippet.dto.validation.ExecutionResponse(true, outputs, emptyList())
+
+    private fun progressiveLogIds(
+        prepared: com.snippetsearcher.snippet.service.PreparedProgressiveTest
+    ): List<UUID> =
+        jdbc.queryForList(
+            "SELECT id FROM log WHERE snippet_id=? OR test_id=?",
+            UUID::class.java,
+            prepared.snippetId,
+            prepared.test.id
+        ).map { requireNotNull(it) }
+
+    private fun assertProgressiveLog(
+        prepared: com.snippetsearcher.snippet.service.PreparedProgressiveTest,
+        outputs: List<String>,
+        expectedStatus: String,
+        expectedActualJson: String,
+    ) {
+        assertEquals(emptyList(), progressiveLogIds(prepared))
+        val result = progressivePersistence.complete(prepared, progressiveExecution(outputs), 42L)
+        assertEquals(expectedStatus, result.status)
+        assertEquals(prepared.test.id, result.testId)
+        assertEquals(outputs, result.actualOutput)
+        assertEquals(prepared.test.output, result.expectedOutput)
+        assertEquals(42L, result.durationMs)
+        assertEquals(listOf(result.logId), progressiveLogIds(prepared))
+        // Read committed data directly, outside the service transaction.
+        assertEquals(1, jdbc.queryForObject("""
+            SELECT count(*) FROM log l JOIN tag t ON t.id=l.tag_id
+            WHERE l.id=? AND l.snippet_id=? AND l.test_id=? AND t.name='test_execution'
+        """.trimIndent(), Int::class.java, result.logId, prepared.snippetId, prepared.test.id))
+        val data = jdbc.query("SELECT name, data FROM data WHERE log_id=?",
+            { row, _ -> row.getString(1) to row.getString(2) }, result.logId)
+        assertEquals(4, data.size)
+        assertEquals(mapOf(
+            "status" to expectedStatus,
+            "actual_output" to expectedActualJson,
+            "expected_output" to "[\"2\",\"5\"]",
+            "duration_ms" to "42",
+        ), data.toMap())
+    }
+
+    private fun assertProgressiveRejected(
+        prepared: com.snippetsearcher.snippet.service.PreparedProgressiveTest,
+        status: HttpStatus,
+        reason: String,
+    ) {
+        assertEquals(emptyList(), progressiveLogIds(prepared))
+        val error = assertFailsWith<ResponseStatusException> {
+            progressivePersistence.complete(prepared, progressiveExecution(), 42L)
+        }
+        assertEquals(status, error.statusCode)
+        assertEquals(reason, error.reason)
+        assertEquals(emptyList(), progressiveLogIds(prepared))
+    }
+
+    @Test
+    fun progressivePersistenceCommitsPassingResultAndLogData() {
+        withProgressivePersistenceFixture { prepared ->
+            assertProgressiveLog(prepared, listOf("2", "5"), "passed", "[\"2\",\"5\"]")
+        }
+    }
+
+    @Test
+    fun progressivePersistenceCommitsFailingResultAndLogData() {
+        withProgressivePersistenceFixture { prepared ->
+            assertProgressiveLog(prepared, listOf("2", "6"), "failed", "[\"2\",\"6\"]")
+        }
+    }
+
+    @Test
+    fun progressivePersistenceRejectsReplacedSource() {
+        withProgressivePersistenceFixture { prepared ->
+            val nextRevision = UUID.randomUUID()
+            snippetPersistence.replaceSource(prepared.snippetId, prepared.source.revision,
+                nextRevision, "/v1/asset/snippets/$nextRevision.ps")
+            assertEquals(nextRevision, snippets.findByIdWithLanguage(prepared.snippetId)!!.sourceRevision)
+            assertProgressiveRejected(prepared, HttpStatus.CONFLICT, "Snippet source changed during test execution")
+        }
+    }
+
+    @Test
+    fun progressivePersistenceRejectsChangedInputs() {
+        withProgressivePersistenceFixture { prepared ->
+            val changed = testPersistence.updateTest(prepared.snippetId, prepared.test.id,
+                TestCreateRequest(prepared.test.name, listOf("3", "2"), prepared.test.output))
+            assertEquals(listOf("3", "2"), changed.input)
+            assertProgressiveRejected(prepared, HttpStatus.CONFLICT, "Test changed during execution")
+        }
+    }
+
+    @Test
+    fun progressivePersistenceRejectsChangedExpectedOutputs() {
+        withProgressivePersistenceFixture { prepared ->
+            val changed = testPersistence.updateTest(prepared.snippetId, prepared.test.id,
+                TestCreateRequest(prepared.test.name, prepared.test.input, listOf("5", "2")))
+            assertEquals(listOf("5", "2"), changed.output)
+            assertProgressiveRejected(prepared, HttpStatus.CONFLICT, "Test changed during execution")
+        }
+    }
+
+    @Test
+    fun progressivePersistenceRejectsRenamedTest() {
+        withProgressivePersistenceFixture { prepared ->
+            val changed = testPersistence.updateTest(prepared.snippetId, prepared.test.id,
+                TestCreateRequest("Renamed", prepared.test.input, prepared.test.output))
+            assertEquals("Renamed", changed.name)
+            assertProgressiveRejected(prepared, HttpStatus.CONFLICT, "Test changed during execution")
+        }
+    }
+
+    @Test
+    fun progressivePersistenceRejectsDeletedTest() {
+        withProgressivePersistenceFixture { prepared ->
+            testPersistence.deleteTest(prepared.snippetId, prepared.test.id)
+            assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM test WHERE id=?", Int::class.java, prepared.test.id))
+            assertProgressiveRejected(prepared, HttpStatus.NOT_FOUND, "Test not found")
+        }
+    }
+
+    @Test
+    fun progressivePersistenceRejectsDeletedSnippet() {
+        withProgressivePersistenceFixture { prepared ->
+            snippetPersistence.deleteSnippetMetadata(prepared.snippetId, prepared.source.revision)
+            assertNull(snippets.findByIdWithLanguage(prepared.snippetId))
+            assertEquals("PENDING_DELETION", lifecycle.get(prepared.snippetId)?.state)
+            assertProgressiveRejected(prepared, HttpStatus.NOT_FOUND, "Snippet unavailable")
+        }
+    }
+
     private fun <T> race(action: (Int) -> T): List<T> {
         val start = CyclicBarrier(2)
         return Executors.newFixedThreadPool(2).use { pool ->
