@@ -38,6 +38,8 @@ sealed interface ClaimResult {
     data object Busy : ClaimResult
 
     data object InvalidPayload : ClaimResult
+
+    data object Exhausted : ClaimResult
 }
 
 class LostProcessingClaim(
@@ -62,7 +64,10 @@ class AnalysisProcessingRepository(
     fun claim(
         event: AnalysisEvent,
         leaseMillis: Long,
+        maxAttempts: Int = 5,
     ): ClaimResult {
+
+        require(maxAttempts in 1..100)
 
         require(leaseMillis in 10_000..3_600_000)
 
@@ -111,6 +116,40 @@ class AnalysisProcessingRepository(
 
         if (existing.state in setOf("COMPLETED", "SKIPPED")) {
             return ClaimResult.Terminal
+        }
+
+        if (existing.state == "FAILED") {
+            return ClaimResult.Exhausted
+        }
+
+        val exhausted = jdbc.update(
+            """
+            UPDATE analysis_event_processing
+            SET state = 'FAILED',
+                claim_token = NULL,
+                claim_expires_at = NULL,
+                completed_at = clock_timestamp(),
+                updated_at = clock_timestamp(),
+                last_error = COALESCE(
+                    last_error,
+                    'ATTEMPTS_EXHAUSTED'
+                )
+            WHERE event_id = ?
+              AND attempts >= ?
+              AND (
+                  state = 'PENDING'
+                  OR (
+                      state = 'PROCESSING'
+                      AND claim_expires_at <= clock_timestamp()
+                  )
+              )
+            """.trimIndent(),
+            event.eventId,
+            maxAttempts,
+        )
+
+        if (exhausted == 1) {
+            return ClaimResult.Exhausted
         }
 
         val token = UUID.randomUUID()
