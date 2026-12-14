@@ -44,6 +44,9 @@ class SecurityConfig {
                     "/actuator/health"
                 ).permitAll()
 
+                // Browser WebSockets authenticate with a verified JWT in the first message.
+                it.requestMatchers(HttpMethod.GET, "/ws/snippets/execution").permitAll()
+
                 it.requestMatchers(
                     HttpMethod.GET,
                     "/auth/me",

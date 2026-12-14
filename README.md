@@ -367,3 +367,43 @@ External microservice clients are mocked.
 
 - Enforce the maximum attempt budget during claim acquisition.
 - Restore previous documentation.
+
+## V12E interactive execution gateway
+
+The public plain JSON WebSocket endpoint is `/ws/snippets/execution`. It is disabled by
+default (`INTERACTIVE_GATEWAY_ENABLED=false`). The browser sends a first message
+`{"type":"START","accessToken":"<Auth0 token>","snippetId":"<UUID>"}`; the token is
+verified with the configured JWT decoder and must identify a human user. SnippetService
+checks ACTIVE ownership and AuthService READ permission, then loads the immutable asset
+referenced by the captured snippet metadata. A later edit does not alter that execution.
+The Auth0 token never reaches PrintScriptService.
+
+SnippetService connects to `/internal/printscript/execution` at the configured trusted
+PrintScriptService host, using `X-API-Key` during the handshake. It sends START with the
+stored version and source. The browser may then send `INPUT` with the current request ID
+and a string value (including an empty string), or `CANCEL`. The gateway forwards ordered
+`OUTPUT`, `INPUT_REQUIRED`, `COMPLETED`, `FAILED`, `CANCELLED`, and `TIMED_OUT` events.
+Only an explicit `COMPLETED` event means success. An unexpected downstream close produces
+a sanitized `FAILED` event if the browser is still connected. Gateway authentication,
+authorization, capacity and transport failures use `{"type":"FAILED","text":"<safe reason>"}`;
+timeouts use `TIMED_OUT`. At most one terminal event is sent per browser connection.
+
+Limits: `INTERACTIVE_GATEWAY_MAX_CONNECTIONS` (16),
+`INTERACTIVE_GATEWAY_MAX_CONNECTIONS_PER_USER` (2),
+`INTERACTIVE_GATEWAY_MAX_UNAUTHENTICATED` (4),
+`INTERACTIVE_GATEWAY_START_TIMEOUT_MS` (10000),
+`INTERACTIVE_GATEWAY_CONNECT_TIMEOUT_MS` (5000), and
+`INTERACTIVE_GATEWAY_MAX_DURATION_MS` (300000). The gateway also stops execution by JWT
+expiration. Browser messages are limited to 16 KiB, downstream frames to 1 MiB, and
+network writes have a five-second transport deadline. Worker pools and queues are bounded.
+Disconnects, terminal events, deadlines and application shutdown cancel or close both
+sides and clean up capacity. Immediate permission-revocation propagation is not supported;
+authorization occurs at execution start.
+
+Allow the configured browser origins and WebSocket Upgrade through the reverse proxy. Use
+HTTPS/WSS and trusted internal networking in production. Enabling the gateway also requires
+enabling PrintScriptService's internal WebSocket feature. Sessions are per connection and
+cannot be reattached after a disconnect. Batch execution and asynchronous analysis remain
+unchanged. Integration tests use a random-port server, signed JWTs, real WebSocket clients,
+an in-process WebSocket upstream and disposable PostgreSQL; AuthService and AssetService
+are mocked.
