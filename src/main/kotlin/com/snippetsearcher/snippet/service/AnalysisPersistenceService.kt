@@ -11,6 +11,7 @@ import java.util.UUID
 @Service
 class AnalysisPersistenceService(
     private val snippetRepository: SnippetRepository,
+    private val lifecycle: OwnershipLifecycle,
     private val logService: LogService,
     private val configService: AnalysisConfigService,
 ) {
@@ -34,6 +35,9 @@ class AnalysisPersistenceService(
         configService.requireCurrent(configSnapshot)
 
         // 2. Lock and verify source revision
+        if (lifecycle.lockActive(snippetId) != configSnapshot.ownerId) {
+            throw ResponseStatusException(HttpStatus.CONFLICT, "Snippet owner changed during formatting")
+        }
         val snippet = snippetRepository.lockSourceRevision(
             snippetId,
             expectedRevision,
@@ -69,6 +73,9 @@ class AnalysisPersistenceService(
         configService.requireCurrent(configSnapshot)
 
         // 2. Lock and verify source revision
+        if (lifecycle.lockActive(snippetId) != configSnapshot.ownerId) {
+            throw ResponseStatusException(HttpStatus.CONFLICT, "Snippet owner changed during linting")
+        }
         val snippet = snippetRepository.lockSourceRevision(
             snippetId,
             expectedRevision,

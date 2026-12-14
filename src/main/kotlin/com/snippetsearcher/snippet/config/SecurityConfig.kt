@@ -60,7 +60,8 @@ class SecurityConfig {
                 it.requestMatchers(
                     HttpMethod.GET,
                     "/snippets",
-                    "/snippets/*"
+                    "/snippets/*",
+                    "/snippets/*/status"
                 ).authenticated()
 
                 it.requestMatchers(

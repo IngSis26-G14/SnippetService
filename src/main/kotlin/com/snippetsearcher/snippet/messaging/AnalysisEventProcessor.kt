@@ -12,6 +12,7 @@ import org.springframework.stereotype.Component
 class AnalysisEventProcessor(
     private val snippetRepository: SnippetRepository,
     private val analysisProcessor: AnalysisProcessor,
+    private val lifecycle: com.snippetsearcher.snippet.service.OwnershipLifecycle,
     private val backgroundTestProcessor: BackgroundTestProcessor,
 ) {
 
@@ -24,17 +25,17 @@ class AnalysisEventProcessor(
         event: AnalysisEvent,
     ) {
 
+        val state = lifecycle.get(event.snippetId)?.state
+        if (state == null || state == "DELETED" || state == "PENDING_DELETION") {
+            logger.info("Ignoring event for deleted or missing snippet: {}", event.snippetId)
+            return
+        }
+        val owner = lifecycle.requireActive(event.snippetId)
         val snippet = snippetRepository
             .findByIdWithLanguage(event.snippetId)
 
         if (snippet == null) {
-
-            logger.info(
-                "Ignoring event for missing snippet: {}",
-                event.snippetId,
-            )
-
-            return
+            error("Active snippet metadata missing: ${event.snippetId}")
         }
 
         when (event.type) {
@@ -43,7 +44,7 @@ class AnalysisEventProcessor(
 
                 val result = analysisProcessor.format(
                     snippet,
-                    event.userId,
+                    owner,
                 )
 
                 check(result.success) {
@@ -55,7 +56,7 @@ class AnalysisEventProcessor(
 
                 val result = analysisProcessor.lint(
                     snippet,
-                    event.userId,
+                    owner,
                 )
 
                 check(result.success) {

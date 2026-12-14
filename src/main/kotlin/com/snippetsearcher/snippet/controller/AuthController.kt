@@ -18,6 +18,7 @@ import java.util.UUID
 class AuthController(
     private val authenticatedUserProvider: AuthenticatedUserProvider,
     private val authServiceClient: AuthServiceClient,
+    private val lifecycle: com.snippetsearcher.snippet.service.OwnershipLifecycle,
 ) {
 
     @GetMapping("/me")
@@ -41,7 +42,11 @@ class AuthController(
     fun getAccessibleSnippets(
         @AuthenticationPrincipal jwt: Jwt,
     ): List<SnippetPermissionInformation> {
-        return authServiceClient.getAccessibleSnippets(jwt)
+        return authServiceClient.getAccessibleSnippets(jwt).filter { permission ->
+            lifecycle.get(permission.snippetId)?.let {
+                it.state == "ACTIVE" && it.owner == permission.ownerId
+            } == true
+        }
     }
 
     @GetMapping("/permissions/{snippetId}")
@@ -49,6 +54,7 @@ class AuthController(
         @AuthenticationPrincipal jwt: Jwt,
         @PathVariable snippetId: UUID,
     ): PermissionCheckResponse {
+        lifecycle.requireActive(snippetId)
         return authServiceClient.getPermission(snippetId, jwt)
     }
 }

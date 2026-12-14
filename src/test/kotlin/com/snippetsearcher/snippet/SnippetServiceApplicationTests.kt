@@ -5,6 +5,7 @@ import com.snippetsearcher.snippet.client.AuthServiceClient
 import com.snippetsearcher.snippet.client.PrintScriptServiceClient
 import com.snippetsearcher.snippet.dto.SnippetCreateRequest
 import com.snippetsearcher.snippet.dto.SnippetUIUpdateRequest
+import com.snippetsearcher.snippet.dto.TestCreateRequest
 import com.snippetsearcher.snippet.dto.snippets.PermissionCheckResponse
 import com.snippetsearcher.snippet.dto.validation.ValidationResponse
 import com.snippetsearcher.snippet.repository.SnippetRepository
@@ -12,6 +13,9 @@ import com.snippetsearcher.snippet.service.AnalysisPersistenceService
 import com.snippetsearcher.snippet.service.LogService
 import com.snippetsearcher.snippet.service.SnippetAnalysisService
 import com.snippetsearcher.snippet.service.SnippetService
+import com.snippetsearcher.snippet.messaging.AnalysisEventProcessor
+import com.snippetsearcher.snippet.events.AnalysisEvent
+import com.snippetsearcher.snippet.events.AnalysisEventType
 import com.snippetsearcher.snippet.service.AnalysisProcessor
 import com.snippetsearcher.snippet.controller.FormatPreviewController
 import com.snippetsearcher.snippet.dto.FormatPreviewRequest
@@ -23,6 +27,13 @@ import org.junit.jupiter.api.Test
 import org.mockito.Mockito
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
+import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc
+import org.springframework.test.web.servlet.MockMvc
+import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get
+import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
+import org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.jwt
+import org.springframework.transaction.PlatformTransactionManager
+import org.springframework.transaction.support.TransactionTemplate
 import org.springframework.http.HttpStatus
 import org.springframework.security.oauth2.jwt.Jwt
 import org.springframework.test.context.DynamicPropertyRegistry
@@ -39,6 +50,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.CountDownLatch
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotEquals
@@ -49,9 +61,11 @@ import tools.jackson.databind.node.JsonNodeFactory
 import com.snippetsearcher.snippet.dto.snippets.SnippetPermissionInformation
 
 @Testcontainers
+@AutoConfigureMockMvc
 @SpringBootTest(properties = [
     "spring.config.import=",
     "app.redis.consumer.enabled=false",
+    "app.ownership.reconciliation.enabled=false",
     "spring.security.oauth2.resourceserver.jwt.issuer-uri=https://issuer.invalid/",
     "spring.security.oauth2.resourceserver.jwt.audiences=test",
     "auth0.claims-namespace=test",
@@ -61,6 +75,14 @@ import com.snippetsearcher.snippet.dto.snippets.SnippetPermissionInformation
     "services.api-key=test-only",
 ])
 class SnippetServiceApplicationTests {
+    @Autowired lateinit var mvc: MockMvc
+    @Autowired lateinit var transactionManager: PlatformTransactionManager
+    @Autowired lateinit var lifecycle: com.snippetsearcher.snippet.service.OwnershipLifecycle
+    @Autowired lateinit var testPersistence: com.snippetsearcher.snippet.service.TestPersistenceService
+    @Autowired lateinit var snippetPersistence: com.snippetsearcher.snippet.service.SnippetPersistenceService
+    @Autowired lateinit var sharing: com.snippetsearcher.snippet.service.SharingService
+    @Autowired lateinit var execution: com.snippetsearcher.snippet.service.SnippetExecutionService
+    @Autowired lateinit var eventProcessor: AnalysisEventProcessor
     @Autowired lateinit var snippets: SnippetRepository
     @Autowired lateinit var downloads: SnippetAnalysisService
     @Autowired lateinit var service: SnippetService
@@ -71,10 +93,277 @@ class SnippetServiceApplicationTests {
     @MockitoBean lateinit var engine: PrintScriptServiceClient
     @MockitoSpyBean lateinit var assets: AssetServiceClient
 
-    private val jwt = Jwt.withTokenValue("test").header("alg", "test").subject("owner").build()
+    private val jwt = Jwt.withTokenValue("test").header("alg", "test").subject("owner").claim("test/user", true).build()
+
+    private fun create(name: String): UUID {
+        Mockito.`when`(engine.validate(Mockito.anyString(), Mockito.anyString()))
+            .thenReturn(ValidationResponse(true, emptyList()))
+        Mockito.doNothing().`when`(assets).storeAsset(Mockito.anyString(), Mockito.anyString())
+        return UUID.fromString(service.createSnippet(
+            SnippetCreateRequest(name, null, "println(1);", "PrintScript", "1.0"), jwt,
+        ).id)
+    }
+
+    @Test
+    fun concurrentActivationStillReturnsCreated() {
+        Mockito.`when`(engine.validate(Mockito.anyString(), Mockito.anyString()))
+            .thenReturn(ValidationResponse(true, emptyList()))
+        Mockito.doNothing().`when`(assets).storeAsset(Mockito.anyString(), Mockito.anyString())
+        Mockito.doAnswer { invocation ->
+            val id = invocation.getArgument<UUID>(0)
+            assertEquals(true, lifecycle.activate(id, "owner"))
+            Unit
+        }.`when`(auth).registerSnippet(Mockito.any(UUID::class.java) ?: UUID.randomUUID(), Mockito.eq("owner") ?: "owner")
+        val created = service.createSnippet(
+            SnippetCreateRequest("concurrent activation", null, "println(1);", "PrintScript", "1.0"), jwt,
+        )
+        assertEquals("ACTIVE", lifecycle.get(UUID.fromString(created.id))?.state)
+    }
+
+    @Test
+    fun creationHttpResponsesAndOwnerOnlyStatus() {
+        Mockito.`when`(engine.validate(Mockito.anyString(), Mockito.anyString()))
+            .thenReturn(ValidationResponse(true, emptyList()))
+        Mockito.doNothing().`when`(assets).storeAsset(Mockito.anyString(), Mockito.anyString())
+        val payload = """{"name":"http create","code":"println(1);","languageName":"PrintScript","version":"1.0"}"""
+        val created = mvc.perform(post("/snippets").with(jwt().jwt(jwt))
+            .contentType("application/json").content(payload)).andReturn().response
+        assertEquals(201, created.status)
+        val activeId = Regex("\"id\":\"([^\"]+)\"").find(created.contentAsString)!!.groupValues[1]
+        assertEquals("{\"id\":\"$activeId\"}", created.contentAsString)
+        val activeStatus = mvc.perform(get("/snippets/$activeId/status").with(jwt().jwt(jwt)))
+            .andReturn().response
+        assertEquals(200, activeStatus.status)
+        assertEquals(true, activeStatus.contentAsString.contains("\"status\":\"ACTIVE\""))
+        val otherJwt = Jwt.withTokenValue("other").header("alg", "test").subject("other")
+            .claim("test/user", true).build()
+        assertEquals(404, mvc.perform(get("/snippets/$activeId/status").with(jwt().jwt(otherJwt)))
+            .andReturn().response.status)
+
+        Mockito.doThrow(IllegalStateException("remote unavailable"))
+            .`when`(auth).registerSnippet(Mockito.any(UUID::class.java) ?: UUID.randomUUID(), Mockito.eq("owner") ?: "owner")
+        val accepted = mvc.perform(post("/snippets").with(jwt().jwt(jwt))
+            .contentType("application/json").content(payload)).andReturn().response
+        assertEquals(202, accepted.status)
+        val pendingId = Regex("\"id\":\"([^\"]+)\"").find(accepted.contentAsString)!!.groupValues[1]
+        assertEquals("PENDING_REGISTRATION", lifecycle.get(UUID.fromString(pendingId))?.state)
+        assertEquals(true, accepted.contentAsString.contains("\"status\":\"PENDING_REGISTRATION\""))
+        val pendingStatus = mvc.perform(get("/snippets/$pendingId/status").with(jwt().jwt(jwt)))
+            .andReturn().response
+        assertEquals(200, pendingStatus.status)
+        assertEquals(true, pendingStatus.contentAsString.contains("\"status\":\"PENDING_REGISTRATION\""))
+        assertEquals(401, mvc.perform(get("/snippets/$pendingId/status")).andReturn().response.status)
+    }
+
+    @Test
+    fun delayedRemoteFailuresCannotOverwriteCompletedOperations() {
+        Mockito.`when`(engine.validate(Mockito.anyString(), Mockito.anyString()))
+            .thenReturn(ValidationResponse(true, emptyList()))
+        Mockito.doNothing().`when`(assets).storeAsset(Mockito.anyString(), Mockito.anyString())
+        Mockito.doAnswer { invocation ->
+            val id = invocation.getArgument<UUID>(0)
+            lifecycle.activate(id, "owner")
+            throw IllegalStateException("lost registration response")
+        }.`when`(auth).registerSnippet(Mockito.any(UUID::class.java) ?: UUID.randomUUID(), Mockito.eq("owner") ?: "owner")
+        val id = UUID.fromString(service.createSnippet(
+            SnippetCreateRequest("lost registration response", null, "println(1);", "PrintScript", "1.0"), jwt,
+        ).id)
+        assertEquals(0, lifecycle.get(id)?.attempts)
+        assertNull(jdbc.queryForObject("SELECT last_error FROM snippet_ownership_lifecycle WHERE snippet_id=?", String::class.java, id))
+        allowOwner(id)
+        Mockito.doAnswer { invocation ->
+            lifecycle.deleted(invocation.getArgument(0), "owner")
+            throw IllegalStateException("lost deletion response")
+        }.`when`(auth).unregisterSnippet(id, "owner")
+        service.deleteSnippet(id, jwt)
+        assertEquals("DELETED", lifecycle.get(id)?.state)
+        assertEquals(0, lifecycle.get(id)?.attempts)
+        assertNull(jdbc.queryForObject("SELECT last_error FROM snippet_ownership_lifecycle WHERE snippet_id=?", String::class.java, id))
+    }
+
+    @Test
+    fun registrationDelayIsClearedWhenDeletionBegins() {
+        val id = create("retry reset")
+        val old = lifecycle.get(id)!!.copy(state = "PENDING_REGISTRATION")
+        jdbc.update("UPDATE snippet_ownership_lifecycle SET attempts=4,next_attempt_at=now()+interval '1 day',last_error='old' WHERE snippet_id=?", id)
+        allowOwner(id)
+        Mockito.doThrow(IllegalStateException("temporary deletion failure")).`when`(auth).unregisterSnippet(id, "owner")
+        service.deleteSnippet(id, jwt)
+        assertEquals("PENDING_DELETION", lifecycle.get(id)?.state)
+        assertEquals(1, lifecycle.get(id)?.attempts)
+        assertEquals(false, jdbc.queryForObject("SELECT next_attempt_at > now()+interval '1 hour' FROM snippet_ownership_lifecycle WHERE snippet_id=?", Boolean::class.java, id))
+        lifecycle.fail(old, IllegalStateException("late registration failure"))
+        assertEquals(1, lifecycle.get(id)?.attempts)
+    }
+
+    @Test
+    fun analysisRejectsAnotherOwnersConfigurationAndManualIdentity() {
+        val id = create("ownership analysis")
+        val revision = snippets.findByIdWithLanguage(id)!!.sourceRevision
+        val foreignFormat = configs.getFormatSnapshot("other")
+        val foreignLint = configs.getLintSnapshot("other")
+        assertEquals(HttpStatus.CONFLICT, assertFailsWith<ResponseStatusException> {
+            analysis.saveFormatting(id, revision, "formatted", "{}", foreignFormat)
+        }.statusCode)
+        assertEquals(HttpStatus.CONFLICT, assertFailsWith<ResponseStatusException> {
+            analysis.saveLinting(id, revision, emptyList(), foreignLint)
+        }.statusCode)
+        allowOwner(id)
+        jdbc.update("UPDATE snippet_ownership_lifecycle SET owner_id='other' WHERE snippet_id=?", id)
+        try {
+            assertEquals(HttpStatus.FORBIDDEN, assertFailsWith<ResponseStatusException> {
+                downloads.formatSnippet(id, jwt)
+            }.statusCode)
+            assertEquals(HttpStatus.FORBIDDEN, assertFailsWith<ResponseStatusException> {
+                downloads.lintSnippet(id, jwt)
+            }.statusCode)
+        } finally {
+            jdbc.update("UPDATE snippet_ownership_lifecycle SET owner_id='owner' WHERE snippet_id=?", id)
+        }
+    }
+
+    @Test
+    fun deletionWaitsForAnalysisPersistenceAndNoResultSurvives() {
+        val id = create("analysis deletion race")
+        val revision = snippets.findByIdWithLanguage(id)!!.sourceRevision
+        val config = configs.getLintSnapshot("owner")
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        Executors.newFixedThreadPool(2).use { pool ->
+            val analysisTask = pool.submit {
+                TransactionTemplate(transactionManager).execute {
+                    analysis.saveLinting(id, revision, emptyList(), config)
+                    entered.countDown()
+                    check(release.await(5, TimeUnit.SECONDS))
+                }
+            }
+            assertEquals(true, entered.await(10, TimeUnit.SECONDS))
+            allowOwner(id)
+            val deletionTask = pool.submit { service.deleteSnippet(id, jwt) }
+            release.countDown()
+            analysisTask.get(10, TimeUnit.SECONDS)
+            deletionTask.get(10, TimeUnit.SECONDS)
+        }
+        assertEquals("DELETED", lifecycle.get(id)?.state)
+        assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM log WHERE snippet_id=?", Int::class.java, id))
+    }
+
+    @Test
+    fun failedRegistrationCanBeReconciled() {
+        Mockito.`when`(engine.validate(Mockito.anyString(), Mockito.anyString()))
+            .thenReturn(ValidationResponse(true, emptyList()))
+        Mockito.doThrow(IllegalStateException("lost response"))
+            .doNothing().`when`(auth).registerSnippet(Mockito.any(UUID::class.java) ?: UUID.randomUUID(), Mockito.eq("owner") ?: "owner")
+        Mockito.doNothing().`when`(assets).storeAsset(Mockito.anyString(), Mockito.anyString())
+
+        val pending = assertFailsWith<com.snippetsearcher.snippet.service.PendingCreation> {
+            service.createSnippet(SnippetCreateRequest("pending", null, "println(1);", "PrintScript", "1.0"), jwt)
+        }
+        val accepted = com.snippetsearcher.snippet.controller.SnippetController(service).pending(pending)
+        assertEquals(HttpStatus.ACCEPTED, accepted.statusCode)
+        assertEquals(pending.snippetId.toString(), accepted.body?.get("id"))
+        assertEquals("PENDING_REGISTRATION", lifecycle.get(pending.snippetId)?.state)
+        assertEquals("owner", lifecycle.get(pending.snippetId)?.owner)
+        assertFailsWith<ResponseStatusException> { lifecycle.requireActive(pending.snippetId) }
+        assertFailsWith<ResponseStatusException> { service.getSnippet(pending.snippetId, jwt) }
+        assertFailsWith<ResponseStatusException> { execution.executeSnippet(pending.snippetId, emptyList(), jwt) }
+        assertFailsWith<ResponseStatusException> { sharing.shareSnippet(pending.snippetId, "other@example.invalid", jwt) }
+
+        // The first response may have been lost after AuthService committed.
+        jdbc.update("UPDATE snippet_ownership_lifecycle SET next_attempt_at=now() WHERE snippet_id=?", pending.snippetId)
+        race { com.snippetsearcher.snippet.service.OwnershipReconciler(lifecycle, auth, 25).reconcile() }
+        assertEquals("ACTIVE", lifecycle.get(pending.snippetId)?.state)
+        Mockito.verify(auth, Mockito.atLeast(2)).registerSnippet(pending.snippetId, "owner")
+    }
+
+    @Test
+    fun permanentRegistrationConflictNeverActivates() {
+        Mockito.`when`(engine.validate(Mockito.anyString(), Mockito.anyString()))
+            .thenReturn(ValidationResponse(true, emptyList()))
+        Mockito.doNothing().`when`(assets).storeAsset(Mockito.anyString(), Mockito.anyString())
+        Mockito.doThrow(ResponseStatusException(HttpStatus.CONFLICT))
+            .`when`(auth).registerSnippet(Mockito.any(UUID::class.java) ?: UUID.randomUUID(), Mockito.eq("owner") ?: "owner")
+
+        val pending = assertFailsWith<com.snippetsearcher.snippet.service.PendingCreation> {
+            service.createSnippet(SnippetCreateRequest("conflict", null, "println(1);", "PrintScript", "1.0"), jwt)
+        }
+        jdbc.update("UPDATE snippet_ownership_lifecycle SET next_attempt_at=now() WHERE snippet_id=?", pending.snippetId)
+        com.snippetsearcher.snippet.service.OwnershipReconciler(lifecycle, auth, 25).reconcile()
+        assertEquals("PENDING_REGISTRATION", lifecycle.get(pending.snippetId)?.state)
+        assertEquals("owner", lifecycle.get(pending.snippetId)?.owner)
+        assertEquals(2, lifecycle.get(pending.snippetId)?.attempts)
+    }
+
+    @Test
+    fun failedUnregistrationLeavesATombstoneForAnOwnerRetry() {
+        Mockito.`when`(engine.validate(Mockito.anyString(), Mockito.anyString()))
+            .thenReturn(ValidationResponse(true, emptyList()))
+        Mockito.doNothing().`when`(assets).storeAsset(Mockito.anyString(), Mockito.anyString())
+        val id = UUID.fromString(service.createSnippet(
+            SnippetCreateRequest("delete", null, "println(1);", "PrintScript", "1.0"), jwt,
+        ).id)
+        testPersistence.createTest(id, TestCreateRequest("example"))
+        analysis.saveLinting(id, snippets.findByIdWithLanguage(id)!!.sourceRevision,
+            emptyList(), configs.getLintSnapshot("owner"))
+        allowOwner(id)
+        Mockito.doThrow(IllegalStateException("temporary outage"))
+            .doNothing().`when`(auth).unregisterSnippet(id, "owner")
+
+        service.deleteSnippet(id, jwt)
+        assertEquals("PENDING_DELETION", lifecycle.get(id)?.state)
+        assertNull(snippets.findByIdWithLanguage(id))
+        assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM test WHERE snippet_id=?", Int::class.java, id))
+        assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM log WHERE snippet_id=?", Int::class.java, id))
+        val other = Jwt.withTokenValue("other").header("alg", "test").subject("other")
+            .claim("test/user", true).build()
+        assertEquals(HttpStatus.FORBIDDEN, assertFailsWith<ResponseStatusException> {
+            service.deleteSnippet(id, other)
+        }.statusCode)
+        service.deleteSnippet(id, jwt)
+        assertEquals("DELETED", lifecycle.get(id)?.state)
+        service.deleteSnippet(id, jwt)
+        assertEquals(false, lifecycle.activate(id, "owner"))
+        eventProcessor.process(AnalysisEvent(type = AnalysisEventType.LINT, snippetId = id, userId = "owner"))
+        assertFailsWith<ResponseStatusException> {
+            testPersistence.createTest(id, TestCreateRequest("late"))
+        }
+        assertFailsWith<ResponseStatusException> {
+            snippetPersistence.replaceSource(id, UUID.randomUUID(), UUID.randomUUID(), "/v1/asset/snippets/late.ps")
+        }
+        assertFailsWith<ResponseStatusException> {
+            analysis.saveLinting(id, snippets.findByIdWithLanguage(id)?.sourceRevision ?: UUID.randomUUID(),
+                emptyList(), configs.getLintSnapshot("owner"))
+        }
+    }
+
+    @Test
+    fun legacyResolutionUsesTheInternalOwnerAndBackgroundAnalysisIgnoresEventUser() {
+        assertEquals("UNRESOLVED", lifecycle.get(unresolvedId)?.state)
+        assertNull(lifecycle.get(unresolvedId)?.owner)
+        val attempts = lifecycle.get(unresolvedId)!!.attempts
+        jdbc.update("UPDATE snippet_ownership_lifecycle SET next_attempt_at=now() WHERE snippet_id=?", unresolvedId)
+        com.snippetsearcher.snippet.service.OwnershipReconciler(lifecycle, auth, 25).reconcile()
+        assertEquals("UNRESOLVED", lifecycle.get(unresolvedId)?.state)
+        assertEquals(attempts + 1, lifecycle.get(unresolvedId)?.attempts)
+        Mockito.`when`(auth.getSnippetOwner(unresolvedId)).thenReturn("owner")
+        jdbc.update("UPDATE snippet_ownership_lifecycle SET next_attempt_at=now() WHERE snippet_id=?", unresolvedId)
+        com.snippetsearcher.snippet.service.OwnershipReconciler(lifecycle, auth, 25).reconcile()
+        assertEquals("owner", lifecycle.requireActive(unresolvedId))
+
+        val snippet = snippets.findByIdWithLanguage(unresolvedId)!!
+        Mockito.doReturn("println(1);").`when`(assets).getAsset(snippet.assetKey)
+        Mockito.`when`(engine.format("println(1);", "1.0", emptyMap()))
+            .thenReturn(FormatResponse(true, "formatted", emptyList()))
+        eventProcessor.process(AnalysisEvent(
+            type = AnalysisEventType.FORMAT, snippetId = unresolvedId, userId = "wrong-user",
+        ))
+        assertEquals("formatted", logs.getFormattedVersion(unresolvedId, "owner"))
+        assertNull(logs.getFormattedVersion(unresolvedId, "wrong-user"))
+    }
 
     @Test
     fun migratedSnippetDownloadsItsLegacyAsset() {
+        lifecycle.resolve(legacyId, "owner")
         val migrated = snippets.findByIdWithLanguage(legacyId)!!
         assertEquals(legacyId, migrated.sourceRevision)
         assertEquals("$legacyId.ps", migrated.assetKey)
@@ -103,7 +392,7 @@ class SnippetServiceApplicationTests {
         val id = UUID.fromString(created.id)
         val original = snippets.findByIdWithLanguage(id)!!
         assertEquals("original", assets.getAsset(original.assetKey))
-        Mockito.verify(auth).registerSnippet(id, jwt)
+        Mockito.verify(auth).registerSnippet(id, "owner")
         allowOwner(id)
         val formatSnapshot = configs.getFormatSnapshot("owner")
         val lintSnapshot = configs.getLintSnapshot("owner")
@@ -320,7 +609,9 @@ class SnippetServiceApplicationTests {
 
     @Test
     fun versionOneProcessingAndPreviewSendOnlyApplicableRules() {
-        val owner = "mixed-versions"
+        // The migrated fixture is unavailable until trusted ownership is resolved.
+        lifecycle.resolve(legacyId, "owner")
+        val owner = "owner"
         val snippet = snippets.findByIdWithLanguage(legacyId)!!
         val enabled = JsonNodeFactory.instance.booleanNode(true)
         configs.updateFormatConfig(owner, AnalysisConfigRequest(mapOf("if-brace-same-line" to enabled)))
@@ -380,6 +671,7 @@ class SnippetServiceApplicationTests {
 
     companion object {
         private val legacyId = UUID.randomUUID()
+        private val unresolvedId = UUID.randomUUID()
 
         @Container @JvmField
         val postgres = PostgreSQLContainer("postgres:16.6-alpine")
@@ -396,6 +688,9 @@ class SnippetServiceApplicationTests {
                 """.trimIndent()).use { statement ->
                     statement.setObject(1, legacyId)
                     statement.setString(2, "/v1/asset/snippets/$legacyId.ps")
+                    assertEquals(1, statement.executeUpdate())
+                    statement.setObject(1, unresolvedId)
+                    statement.setString(2, "/v1/asset/snippets/$unresolvedId.ps")
                     assertEquals(1, statement.executeUpdate())
                 }
             }

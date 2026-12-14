@@ -12,6 +12,7 @@ import java.util.UUID
 @Service
 class SharingService(
     private val authServiceClient: AuthServiceClient,
+    private val lifecycle: com.snippetsearcher.snippet.service.OwnershipLifecycle,
     private val snippetRepository: SnippetRepository,
 ) {
 
@@ -74,12 +75,13 @@ class SharingService(
         jwt: Jwt,
     ) {
 
+        val localOwner = lifecycle.requireActive(snippetId)
         val permission = authServiceClient.getPermission(
             snippetId,
             jwt,
         )
 
-        if (!permission.isOwner) {
+        if (!permission.isOwner || permission.userId != localOwner) {
             throw ResponseStatusException(
                 HttpStatus.FORBIDDEN,
                 "Only the owner can manage snippet permissions"
