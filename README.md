@@ -407,3 +407,18 @@ cannot be reattached after a disconnect. Batch execution and asynchronous analys
 unchanged. Integration tests use a random-port server, signed JWTs, real WebSocket clients,
 an in-process WebSocket upstream and disposable PostgreSQL; AuthService and AssetService
 are mocked.
+
+### V12E lifecycle hardening
+
+Admission, initialization registration, deadlines and connection cleanup share a short-lived
+state lock. Network operations run outside that lock. A connection retains capacity while
+initialization, browser commands, upstream callbacks or its dedicated close task are active.
+The bounded close executor cancels or aborts the upstream and serializes browser terminal
+writes and closure; the deadline scheduler does not perform socket I/O. The START timer is
+cancelled on successful initialization. JWT expiration is also checked before authorization,
+asset retrieval and upstream START. Normal output cannot follow a selected terminal event.
+
+The internal HTTP client's handshake cancellation is best-effort; a late socket is aborted
+by the completion/onOpen path. Transport write and close deadlines depend on the configured
+Tomcat implementation. Limits are per replica, not distributed. Live Auth0 and production
+reverse-proxy/TLS behavior remain to be verified. The gateway stays disabled by default.

@@ -2,6 +2,7 @@ package com.snippetsearcher.snippet.client
 
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.stereotype.Component
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty
 import jakarta.annotation.PreDestroy
 import java.net.URI
 import java.net.http.HttpClient
@@ -13,6 +14,7 @@ import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
 @Component
+@ConditionalOnProperty(name = ["app.execution.gateway.enabled"], havingValue = "true")
 class PrintScriptInteractiveClient(
     @Value("\${services.printscript.base-url}") baseUrl: String,
     @Value("\${services.api-key}") private val apiKey: String,

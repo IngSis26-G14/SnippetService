@@ -54,6 +54,12 @@ import java.util.concurrent.atomic.AtomicInteger
 import com.nimbusds.jose.jwk.JWKSet
 import com.nimbusds.jose.jwk.RSAKey
 import com.nimbusds.jose.jwk.source.ImmutableJWKSet
+import com.snippetsearcher.snippet.service.InteractiveExecutionGatewayService
+import com.snippetsearcher.snippet.service.InteractiveSource
+import com.snippetsearcher.snippet.websocket.InteractiveExecutionWebSocketHandler
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.ScheduledThreadPoolExecutor
+import org.springframework.test.util.ReflectionTestUtils
 import kotlin.test.*
 
 @Testcontainers
@@ -89,14 +95,17 @@ class InteractiveExecutionGatewayTests {
     private class Receiver : WebSocket.Listener {
         val messages = LinkedBlockingQueue<String>()
         val closed = CompletableFuture<Unit>()
+        val closeCode = CompletableFuture<Int>()
         override fun onOpen(webSocket: WebSocket) { webSocket.request(1) }
+        private val partial = StringBuilder()
         override fun onText(webSocket: WebSocket, data: CharSequence, last: Boolean): CompletionStage<*>? {
-            if (last) messages.put(data.toString())
+            partial.append(data)
+            if (last) { messages.put(partial.toString()); partial.setLength(0) }
             webSocket.request(1)
             return null
         }
         override fun onClose(webSocket: WebSocket, statusCode: Int, reason: String): CompletionStage<*>? {
-            closed.complete(Unit); return null
+            closeCode.complete(statusCode); closed.complete(Unit); return null
         }
         override fun onError(webSocket: WebSocket, error: Throwable) { closed.complete(Unit) }
         fun next(): String = messages.poll(5, TimeUnit.SECONDS) ?: error("Timed out waiting for gateway event")
@@ -203,8 +212,8 @@ class InteractiveExecutionGatewayTests {
         send(a, """{"type":"INPUT","requestId":1,"value":"x"}""")
         assertContains(ar.next(), "FAILED")
         val (b, br) = connect(); start(b); assertContains(br.next(), "OUTPUT")
-        start(b)
         assertContains(br.next(), "INPUT_REQUIRED")
+        start(b)
         assertContains(br.next(), "FAILED")
     }
 
@@ -313,11 +322,15 @@ class InteractiveExecutionGatewayTests {
     }
 
     @Test fun unauthenticatedConnectionLimitIsIndependent() {
-        val (first, _) = connect()
-        val (second, _) = connect()
-        val third = runCatching { connect() }
-        third.getOrNull()?.second?.closed?.get(5, TimeUnit.SECONDS)
-        first.abort(); second.abort()
+        val (first, firstReceiver) = connect()
+        val (second, secondReceiver) = connect()
+        try {
+            assertOverloaded()
+            first.sendClose(WebSocket.NORMAL_CLOSURE, "").get(5, TimeUnit.SECONDS)
+            firstReceiver.closed.get(5, TimeUnit.SECONDS)
+            val (replacement, _) = connectWhenCapacityAvailable()
+            replacement.abort()
+        } finally { first.abort(); second.abort() }
     }
 
     @Test fun oneBrowserCannotSupplyInputToAnotherExecution() {
@@ -330,6 +343,200 @@ class InteractiveExecutionGatewayTests {
         assertContains(firstReceiver.next(), "FAILED")
         assertFalse(second.isOutputClosed)
         second.abort()
+    }
+
+    private fun assertOverloaded() {
+        val (socket, receiver) = connect()
+        try { assertEquals(1013, receiver.closeCode.get(5, TimeUnit.SECONDS)) }
+        finally { socket.abort() }
+    }
+
+    private fun connectWhenCapacityAvailable(): Pair<WebSocket, Receiver> {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (System.nanoTime() < deadline) {
+            val candidate = connect()
+            try {
+                assertEquals(1013, candidate.second.closeCode.get(100, TimeUnit.MILLISECONDS))
+                candidate.first.abort()
+            } catch (_: TimeoutException) { return candidate }
+        }
+        error("Connection capacity did not become available")
+    }
+
+    @Test fun explicitCancelForwardsTerminalEvent() {
+        setupAuthorized(); upstream.mode = "hold"
+        val (socket, receiver) = connect()
+        try {
+            start(socket)
+            assertNotNull(upstream.starts.poll(5, TimeUnit.SECONDS))
+            send(socket, """{"type":"CANCEL"}""")
+            assertContains(receiver.next(), "CANCELLED")
+            receiver.closed.get(5, TimeUnit.SECONDS)
+            assertTrue(receiver.messages.isEmpty())
+            assertNotNull(upstream.closed.poll(5, TimeUnit.SECONDS))
+        } finally { socket.abort() }
+    }
+
+    @Test fun globalConnectionLimitIsIndependentAndReusable() {
+        setupAuthorized(); upstream.mode = "hold"
+        val opened = mutableListOf<Pair<WebSocket, Receiver>>()
+        try {
+            repeat(3) { index ->
+                val connection = connect()
+                opened.add(connection)
+                start(connection.first, token(subject = "user-$index"))
+                assertNotNull(upstream.starts.poll(5, TimeUnit.SECONDS))
+            }
+            // All three admitted sessions are authenticated and use distinct users.
+            assertOverloaded()
+            val first = opened.first()
+            first.first.sendClose(WebSocket.NORMAL_CLOSURE, "").get(5, TimeUnit.SECONDS)
+            first.second.closed.get(5, TimeUnit.SECONDS)
+            assertNotNull(upstream.closed.poll(5, TimeUnit.SECONDS))
+            val replacement = connectWhenCapacityAvailable()
+            opened.add(replacement)
+            start(replacement.first, token(subject = "replacement"))
+            assertNotNull(upstream.starts.poll(5, TimeUnit.SECONDS))
+        } finally { opened.forEach { it.first.abort() } }
+    }
+
+    @Test fun successfulStartSurvivesObsoleteInitializationDeadline() {
+        setupAuthorized(); upstream.mode = "normal"
+        val (socket, receiver) = connect()
+        try {
+            start(socket)
+            assertContains(receiver.next(), "OUTPUT")
+            assertContains(receiver.next(), "INPUT_REQUIRED")
+            // No event is expected past the configured 1500 ms initialization deadline.
+            assertNull(receiver.messages.poll(1800, TimeUnit.MILLISECONDS))
+            assertFalse(receiver.closed.isDone)
+            send(socket, """{"type":"CANCEL"}""")
+            assertContains(receiver.next(), "CANCELLED")
+            receiver.closed.get(5, TimeUnit.SECONDS)
+        } finally { socket.abort() }
+    }
+
+    @Test fun initializationTimeoutPreventsLateDownstreamStart() {
+        setupAuthorized()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        Mockito.doAnswer {
+            entered.countDown()
+            check(release.await(8, TimeUnit.SECONDS))
+            source
+        }.`when`(assets).getAsset("$revision.ps")
+        val (socket, receiver) = connect()
+        try {
+            start(socket)
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            assertContains(receiver.next(), "TIMED_OUT")
+            receiver.closed.get(5, TimeUnit.SECONDS)
+            release.countDown()
+            Mockito.verify(interactiveClient, Mockito.after(500).never())
+                .connect(Mockito.any(WebSocket.Listener::class.java) ?: object : WebSocket.Listener {})
+            assertTrue(upstream.starts.isEmpty())
+        } finally { release.countDown(); socket.abort() }
+    }
+
+    private fun mockBrowser(name: String): WebSocketSession = Mockito.mock(WebSocketSession::class.java).also {
+        Mockito.`when`(it.id).thenReturn(name)
+        Mockito.`when`(it.isOpen).thenReturn(true)
+    }
+
+    @Test fun disconnectedInitializationRetainsCapacityUntilWorkFinishes() {
+        val gateway = Mockito.mock(InteractiveExecutionGatewayService::class.java)
+        val client = Mockito.mock(PrintScriptInteractiveClient::class.java)
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val finished = CountDownLatch(1)
+        Mockito.doAnswer {
+            entered.countDown()
+            try {
+                check(release.await(8, TimeUnit.SECONDS))
+                throw IllegalStateException("Authorization interrupted by test")
+            } finally { finished.countDown() }
+        }.`when`(gateway).authorizeAndLoad(Mockito.anyString(), Mockito.eq(id) ?: id,
+            Mockito.any<() -> Boolean>() ?: { true })
+        val handler = InteractiveExecutionWebSocketHandler(gateway, client, upstream.mapper, 1, 1, 1, 10_000, 5_000, 10_000)
+        val first = mockBrowser("first")
+        try {
+            handler.afterConnectionEstablished(first)
+            handler.handleMessage(first, TextMessage("""{"type":"START","accessToken":"token","snippetId":"$id"}"""))
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            handler.afterConnectionClosed(first, CloseStatus.NORMAL)
+            Mockito.verify(first, Mockito.timeout(5000)).close()
+            val excess = mockBrowser("excess")
+            handler.afterConnectionEstablished(excess)
+            Mockito.verify(excess).close(CloseStatus.SERVICE_OVERLOAD)
+            val timers = ReflectionTestUtils.getField(handler, "timers") as ScheduledThreadPoolExecutor
+            assertTrue(timers.queue.isEmpty())
+            release.countDown()
+            assertTrue(finished.await(5, TimeUnit.SECONDS))
+            Mockito.verify(client, Mockito.never()).connect(Mockito.any(WebSocket.Listener::class.java) ?: object : WebSocket.Listener {})
+        } finally { release.countDown(); handler.shutdown() }
+    }
+
+    @Test fun blockedBrowserOutputCannotBlockDeadlineSelectionOrFollowTerminalEvent() {
+        val gateway = Mockito.mock(InteractiveExecutionGatewayService::class.java)
+        val client = Mockito.mock(PrintScriptInteractiveClient::class.java)
+        val downstream = Mockito.mock(WebSocket::class.java)
+        val listener = CompletableFuture<WebSocket.Listener>()
+        val ready = CountDownLatch(1)
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val messages = LinkedBlockingQueue<String>()
+        val terminalDelivered = CountDownLatch(1)
+        val browserSocket = mockBrowser("blocked")
+        val jwt = Jwt.withTokenValue("test-token").header("alg", "RS256").subject("owner")
+            .expiresAt(Instant.now().plusSeconds(60)).build()
+        Mockito.doReturn(jwt to InteractiveSource(source, "1.1", revision, "owner"))
+            .`when`(gateway).authorizeAndLoad(Mockito.anyString(), Mockito.eq(id) ?: id,
+                Mockito.any<() -> Boolean>() ?: { true })
+        Mockito.doAnswer { call ->
+            listener.complete(call.getArgument(0))
+            CompletableFuture.completedFuture(downstream)
+        }.`when`(client).connect(Mockito.any(WebSocket.Listener::class.java) ?: object : WebSocket.Listener {})
+        Mockito.`when`(downstream.sendText(Mockito.anyString(), Mockito.eq(true)))
+            .thenReturn(CompletableFuture.completedFuture(downstream))
+        Mockito.doAnswer { ready.countDown(); null }.`when`(downstream).request(1)
+        Mockito.doAnswer { call ->
+            val payload = call.getArgument<TextMessage>(0).payload
+            if (payload.contains("OUTPUT")) {
+                entered.countDown()
+                check(release.await(10, TimeUnit.SECONDS))
+            }
+            messages.add(payload)
+            if (payload.contains("TIMED_OUT")) terminalDelivered.countDown()
+            null
+        }.`when`(browserSocket).sendMessage(Mockito.any(TextMessage::class.java) ?: TextMessage(""))
+        val handler = InteractiveExecutionWebSocketHandler(gateway, client, upstream.mapper, 2, 1, 2, 1500, 5000, 1000)
+        val outputThread = Thread {
+            listener.get(5, TimeUnit.SECONDS).onText(downstream, """{"type":"OUTPUT","text":"first"}""", true)
+        }.apply { isDaemon = true }
+        try {
+            handler.afterConnectionEstablished(browserSocket)
+            handler.handleMessage(browserSocket, TextMessage("""{"type":"START","accessToken":"token","snippetId":"$id"}"""))
+            assertTrue(ready.await(5, TimeUnit.SECONDS))
+            outputThread.start()
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            // The timeout must select closure and abort upstream despite the blocked browser write.
+            Mockito.verify(downstream, Mockito.timeout(5000).atLeastOnce()).abort()
+            assertEquals(1L, terminalDelivered.count)
+            // Simulate a late callback after selection of the terminal event.
+            listener.get(5, TimeUnit.SECONDS).onText(downstream, """{"type":"OUTPUT","text":"late"}""", true)
+            // A second connection's deadline must not wait for the first socket write.
+            val other = mockBrowser("other")
+            handler.afterConnectionEstablished(other)
+            Mockito.verify(other, Mockito.timeout(5000)).close()
+            release.countDown()
+            assertTrue(terminalDelivered.await(5, TimeUnit.SECONDS))
+            outputThread.join(5000)
+            assertFalse(outputThread.isAlive)
+            Mockito.verify(browserSocket, Mockito.timeout(5000)).close()
+            assertEquals(listOf("OUTPUT", "TIMED_OUT"), messages.map { upstream.mapper.readTree(it).path("type").asText() })
+            val timers = ReflectionTestUtils.getField(handler, "timers") as ScheduledThreadPoolExecutor
+            assertTrue(timers.queue.isEmpty())
+        } finally { release.countDown(); outputThread.join(5000); handler.shutdown() }
     }
 
     @TestConfiguration
@@ -383,7 +590,7 @@ class InteractiveExecutionGatewayTests {
                     session.sendMessage(TextMessage("""{"type":"OUTPUT","text":"next"}"""))
                     session.sendMessage(TextMessage("""{"type":"INPUT_REQUIRED","text":"Again?","requestId":2}"""))
                 } else session.sendMessage(TextMessage("""{"type":"COMPLETED"}"""))
-                "CANCEL" -> session.close(CloseStatus.NORMAL)
+                "CANCEL" -> session.sendMessage(TextMessage("""{"type":"CANCELLED"}"""))
             }
         }
         override fun afterConnectionClosed(session: WebSocketSession, status: CloseStatus) { closed.put(session.id) }
