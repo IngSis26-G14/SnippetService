@@ -26,18 +26,7 @@ class AnalysisEventPublisher(
         event: AnalysisEvent,
     ): RecordId {
 
-        val fields = mapOf(
-
-            "eventId" to event.eventId.toString(),
-
-            "type" to event.type.name,
-
-            "snippetId" to event.snippetId.toString(),
-
-            "userId" to event.userId,
-
-            "createdAt" to event.createdAt.toString(),
-        )
+        val fields = event.toFields()
 
         val recordId = redisTemplate
             .opsForStream<String, String>()

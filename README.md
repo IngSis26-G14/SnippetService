@@ -65,3 +65,41 @@ conditional. Persistent 403/409 ownership conflicts stay pending with a 24-hour 
 operator investigation. Set OWNERSHIP_RECONCILIATION_ENABLED=false to pause scheduling.
 An entirely new POST /snippets request may create a second snippet if the first response
 was lost because public creation idempotency keys are outside this milestone.
+
+## Analysis outbox (V8)
+
+Deploy this version only after V7B and apply Flyway V8 before starting the relay. The
+`analysis_outbox` table stores a stable event UUID, type, snippet and user identity, source
+revision, applicable configuration revision, creation time, publication state, attempts,
+claim token and lease, next retry time, published time, and a safe failure class. It has no
+cascading snippet foreign key, so deletion cannot remove unpublished events.
+
+`AnalysisOutboxRepository.enqueue` requires an existing PostgreSQL transaction. A future
+business mutation can insert its event in the same transaction; rollback removes both.
+Enqueue does not contact Redis. No automatic snippet or configuration event producers are
+connected in V8, so deploying the relay alone creates no automatic analysis jobs.
+
+The relay attempts at most one configured batch per invocation. It claims one event using
+`FOR UPDATE SKIP LOCKED`, commits the claim, then publishes it to the existing Redis Stream
+before claiming the next event. It marks a row PUBLISHED only after Redis
+returns a record ID. Failed publication returns a row to PENDING with capped exponential
+backoff. An expired claim is eligible again; a claim token prevents an old worker from
+finalizing a newer claim. Claims and publication use separate short database transactions.
+
+Publication is **at least once**. A crash after Redis accepts a message and before the
+PUBLISHED update can produce a duplicate message with the same logical event UUID and
+payload. Redis accepting a message does not establish consumer success or immunity from
+Redis data loss. The consumer still accepts legacy messages without revision fields; new
+outbox events include `sourceRevision` and, for FORMAT/LINT, `configRevision`.
+Consumer idempotency, revision validation and pending-message recovery are needed before
+connecting automatic business-event producers. Outbox rows are retained; pruning is not
+implemented.
+
+Relay settings: `OUTBOX_RELAY_ENABLED` (default `true`), `OUTBOX_BATCH_SIZE` (default 25,
+clamped to 1..100), `OUTBOX_INTERVAL_MS` (default 5000), and `OUTBOX_CLAIM_LEASE_MS`
+(default 30000; valid range 10000..3600000). The lease must exceed the Redis command
+timeout plus the expected local publication-finalization time with a safety margin. With
+the default 5-second Redis timeout, use at least 10 seconds; increase the lease if the
+Redis timeout is raised. Disable the relay while staging the migration if needed.
+Redis Stream and group settings remain `app.redis.streams.analysis` and
+`app.redis.groups.analysis`.

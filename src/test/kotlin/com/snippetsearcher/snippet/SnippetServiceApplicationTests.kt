@@ -16,6 +16,10 @@ import com.snippetsearcher.snippet.service.SnippetService
 import com.snippetsearcher.snippet.messaging.AnalysisEventProcessor
 import com.snippetsearcher.snippet.events.AnalysisEvent
 import com.snippetsearcher.snippet.events.AnalysisEventType
+import com.snippetsearcher.snippet.messaging.AnalysisEventPublisher
+import com.snippetsearcher.snippet.messaging.AnalysisOutboxRepository
+import com.snippetsearcher.snippet.messaging.AnalysisOutboxRelay
+import org.springframework.data.redis.connection.stream.RecordId
 import com.snippetsearcher.snippet.service.AnalysisProcessor
 import com.snippetsearcher.snippet.controller.FormatPreviewController
 import com.snippetsearcher.snippet.dto.FormatPreviewRequest
@@ -24,6 +28,7 @@ import com.snippetsearcher.snippet.dto.validation.LintResponse
 import org.springframework.jdbc.core.JdbcTemplate
 import org.flywaydb.core.Flyway
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.AfterEach
 import org.mockito.Mockito
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
@@ -66,6 +71,7 @@ import com.snippetsearcher.snippet.dto.snippets.SnippetPermissionInformation
     "spring.config.import=",
     "app.redis.consumer.enabled=false",
     "app.ownership.reconciliation.enabled=false",
+    "app.outbox.enabled=false",
     "spring.security.oauth2.resourceserver.jwt.issuer-uri=https://issuer.invalid/",
     "spring.security.oauth2.resourceserver.jwt.audiences=test",
     "auth0.claims-namespace=test",
@@ -75,6 +81,10 @@ import com.snippetsearcher.snippet.dto.snippets.SnippetPermissionInformation
     "services.api-key=test-only",
 ])
 class SnippetServiceApplicationTests {
+    @AfterEach
+    fun clearDisposableOutboxRows() {
+        jdbc.update("DELETE FROM analysis_outbox")
+    }
     @Autowired lateinit var mvc: MockMvc
     @Autowired lateinit var transactionManager: PlatformTransactionManager
     @Autowired lateinit var lifecycle: com.snippetsearcher.snippet.service.OwnershipLifecycle
@@ -89,6 +99,8 @@ class SnippetServiceApplicationTests {
     @Autowired lateinit var analysis: AnalysisPersistenceService
     @Autowired lateinit var logs: LogService
     @Autowired lateinit var configs: AnalysisConfigService
+    @Autowired lateinit var outbox: AnalysisOutboxRepository
+    @MockitoBean lateinit var publisher: AnalysisEventPublisher
     @MockitoBean lateinit var auth: AuthServiceClient
     @MockitoBean lateinit var engine: PrintScriptServiceClient
     @MockitoSpyBean lateinit var assets: AssetServiceClient
@@ -652,6 +664,224 @@ class SnippetServiceApplicationTests {
         assertEquals(true, requests.any { it.rules == committed.rules })
         configs.updateFormatConfig(user, AnalysisConfigRequest(committed.rules))
         assertEquals(committed, configs.getFormatSnapshot(user))
+    }
+
+    private fun outboxEvent(type: AnalysisEventType = AnalysisEventType.FORMAT) = AnalysisEvent(
+        type = type, snippetId = UUID.randomUUID(), userId = "owner",
+        createdAt = java.time.Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS),
+        sourceRevision = UUID.randomUUID(),
+        configRevision = if (type == AnalysisEventType.TEST_EXECUTION) null else UUID.randomUUID(),
+    )
+
+    private fun outboxState(id: UUID): String = jdbc.queryForObject(
+        "SELECT state FROM analysis_outbox WHERE event_id=?", String::class.java, id,
+    )!!
+
+    private fun orderedOutboxEvents(count: Int): List<AnalysisEvent> {
+        val base = java.time.Instant.parse("2026-01-01T00:00:00Z")
+        return (0 until count).map { index ->
+            outboxEvent().copy(createdAt = base.plusSeconds(index.toLong()))
+        }
+    }
+
+    @Test
+    fun outboxEnqueueJoinsBusinessTransactionAndRollsBackWithIt() {
+        val id = create("outbox business mutation")
+        val committed = outboxEvent().copy(
+            snippetId = id,
+            sourceRevision = snippets.findByIdWithLanguage(id)!!.sourceRevision,
+            configRevision = configs.getFormatSnapshot("owner").revision,
+        )
+        val rolledBack = outboxEvent().copy(snippetId = id)
+        assertFailsWith<org.springframework.transaction.IllegalTransactionStateException> {
+            outbox.enqueue(outboxEvent())
+        }
+        TransactionTemplate(transactionManager).execute {
+            jdbc.update("UPDATE snippet SET name='outbox committed' WHERE id=?", id)
+            outbox.enqueue(committed)
+        }
+        assertEquals("PENDING", outboxState(committed.eventId))
+        assertEquals("outbox committed", snippets.findByIdWithLanguage(id)?.name)
+        assertFailsWith<IllegalStateException> {
+            TransactionTemplate(transactionManager).execute {
+                jdbc.update("UPDATE snippet SET name='outbox rolled back' WHERE id=?", id)
+                outbox.enqueue(rolledBack)
+                throw IllegalStateException("rollback")
+            }
+        }
+        assertEquals("outbox committed", snippets.findByIdWithLanguage(id)?.name)
+        assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM analysis_outbox WHERE event_id=?", Int::class.java, rolledBack.eventId))
+        Mockito.verifyNoInteractions(publisher)
+        allowOwner(id)
+        service.deleteSnippet(id, jwt)
+        assertEquals("PENDING", outboxState(committed.eventId))
+    }
+
+    @Test
+    fun outboxValidatesRevisionIdentityAndLegacyMessagesDecode() {
+        val event = outboxEvent()
+        for (invalid in listOf(
+            event.copy(sourceRevision = null),
+            event.copy(configRevision = null),
+            outboxEvent(AnalysisEventType.TEST_EXECUTION).copy(configRevision = UUID.randomUUID()),
+        )) {
+            assertFailsWith<org.springframework.dao.InvalidDataAccessApiUsageException> {
+                TransactionTemplate(transactionManager).execute { outbox.enqueue(invalid) }
+            }
+        }
+        assertEquals(event, AnalysisEvent.fromFields(event.toFields()))
+        val legacy = AnalysisEvent.fromFields(event.toFields() - "sourceRevision" - "configRevision")
+        assertNull(legacy.sourceRevision)
+        assertNull(legacy.configRevision)
+        assertEquals(event.eventId, legacy.eventId)
+    }
+
+    @Test
+    fun relayPublishesAndDoesNotSelectPublishedEventAgain() {
+        val event = outboxEvent()
+        TransactionTemplate(transactionManager).execute { outbox.enqueue(event) }
+        val sent = mutableListOf<AnalysisEvent>()
+        Mockito.doAnswer { call ->
+            sent.add(call.getArgument(0))
+            RecordId.of("1-0")
+        }.`when`(publisher).publish(Mockito.any(AnalysisEvent::class.java) ?: event)
+        val relay = AnalysisOutboxRelay(outbox, publisher, 10, 30_000)
+        relay.relay()
+        assertEquals("PUBLISHED", outboxState(event.eventId))
+        assertEquals(listOf(event), sent)
+        assertEquals(event, AnalysisEvent.fromFields(sent.single().toFields()))
+        relay.relay()
+        assertEquals(1, sent.size)
+    }
+
+    @Test
+    fun relayClaimsOnlyTheEventItIsAboutToPublish() {
+        val events = orderedOutboxEvents(3)
+        TransactionTemplate(transactionManager).execute { events.forEach(outbox::enqueue) }
+        val published = mutableListOf<UUID>()
+        Mockito.doAnswer { call ->
+            val id = call.getArgument<AnalysisEvent>(0).eventId
+            published.add(id)
+            assertEquals("CLAIMED", outboxState(id))
+            assertEquals(1, jdbc.queryForObject(
+                "SELECT count(*) FROM analysis_outbox WHERE state='CLAIMED'", Int::class.java,
+            ))
+            if (id == events[0].eventId) {
+                assertEquals("PENDING", outboxState(events[1].eventId))
+                assertEquals("PENDING", outboxState(events[2].eventId))
+            }
+            if (id == events[1].eventId) {
+                assertEquals("PUBLISHED", outboxState(events[0].eventId))
+                assertEquals("PENDING", outboxState(events[2].eventId))
+            }
+            RecordId.of("1-0")
+        }.`when`(publisher).publish(Mockito.any(AnalysisEvent::class.java) ?: events[0])
+        AnalysisOutboxRelay(outbox, publisher, 3, 30_000).relay()
+        assertEquals(events.map { it.eventId }, published)
+        assertEquals(events.map { "PUBLISHED" }, events.map { outboxState(it.eventId) })
+    }
+
+    @Test
+    fun laterEventReceivesFreshLeaseAfterEarlierClaimIsLost() {
+        val events = orderedOutboxEvents(2)
+        TransactionTemplate(transactionManager).execute { events.forEach(outbox::enqueue) }
+        Mockito.doAnswer { call ->
+            val id = call.getArgument<AnalysisEvent>(0).eventId
+            if (id == events[0].eventId) {
+                // Model a slow, failed publication whose claim has already expired.
+                jdbc.update("""
+                    UPDATE analysis_outbox SET state='PENDING',claim_token=NULL,
+                        claim_expires_at=NULL,next_attempt_at=now()+interval '1 hour'
+                    WHERE event_id=?
+                """.trimIndent(), id)
+                throw IllegalStateException("publication response lost")
+            }
+            assertEquals("CLAIMED", outboxState(id))
+            assertEquals(true, jdbc.queryForObject("""
+                SELECT claim_expires_at > now() + interval '20 seconds'
+                FROM analysis_outbox WHERE event_id=?
+            """.trimIndent(), Boolean::class.java, id))
+            RecordId.of("1-0")
+        }.`when`(publisher).publish(Mockito.any(AnalysisEvent::class.java) ?: events[0])
+        AnalysisOutboxRelay(outbox, publisher, 2, 30_000).relay()
+        assertEquals("PENDING", outboxState(events[0].eventId))
+        assertEquals("PUBLISHED", outboxState(events[1].eventId))
+    }
+
+    @Test
+    fun relayHonorsConfiguredMaximumAndRequiresAdequateLease() {
+        val events = orderedOutboxEvents(3)
+        TransactionTemplate(transactionManager).execute { events.forEach(outbox::enqueue) }
+        Mockito.doReturn(RecordId.of("1-0")).`when`(publisher)
+            .publish(Mockito.any(AnalysisEvent::class.java) ?: events[0])
+        assertFailsWith<IllegalArgumentException> { AnalysisOutboxRelay(outbox, publisher, 2, 5_000) }
+        val relay = AnalysisOutboxRelay(outbox, publisher, 2, 30_000)
+        relay.relay()
+        assertEquals("PUBLISHED", outboxState(events[0].eventId))
+        assertEquals("PUBLISHED", outboxState(events[1].eventId))
+        assertEquals("PENDING", outboxState(events[2].eventId))
+        Mockito.verify(publisher, Mockito.times(2)).publish(Mockito.any(AnalysisEvent::class.java) ?: events[0])
+        relay.relay()
+        assertEquals("PUBLISHED", outboxState(events[2].eventId))
+    }
+
+    @Test
+    fun failedPublicationRetriesSameEventAndDoesNotBlockAnother() {
+        val failing = outboxEvent()
+        val succeeding = outboxEvent(AnalysisEventType.TEST_EXECUTION)
+        TransactionTemplate(transactionManager).execute {
+            outbox.enqueue(failing)
+            outbox.enqueue(succeeding)
+        }
+        val sent = mutableListOf<AnalysisEvent>()
+        Mockito.doAnswer { call ->
+            val event = call.getArgument<AnalysisEvent>(0)
+            sent.add(event)
+            if (event.eventId == failing.eventId && sent.count { it.eventId == failing.eventId } == 1)
+                throw IllegalStateException("redis unavailable")
+            RecordId.of("1-0")
+        }.`when`(publisher).publish(Mockito.any(AnalysisEvent::class.java) ?: failing)
+        val relay = AnalysisOutboxRelay(outbox, publisher, 10, 30_000)
+        relay.relay()
+        assertEquals("PENDING", outboxState(failing.eventId))
+        assertEquals("PUBLISHED", outboxState(succeeding.eventId))
+        assertEquals(1, jdbc.queryForObject("SELECT attempts FROM analysis_outbox WHERE event_id=?", Int::class.java, failing.eventId))
+        jdbc.update("UPDATE analysis_outbox SET next_attempt_at=now() WHERE event_id=?", failing.eventId)
+        relay.relay()
+        assertEquals("PUBLISHED", outboxState(failing.eventId))
+        assertEquals(listOf(failing, failing), sent.filter { it.eventId == failing.eventId })
+    }
+
+    @Test
+    fun expiredClaimRecoversAndOldWorkerCannotFinalizeNewClaim() {
+        val event = outboxEvent()
+        TransactionTemplate(transactionManager).execute { outbox.enqueue(event) }
+        val first = outbox.claim(1, 30_000).single()
+        assertEquals(emptyList(), outbox.claim(1, 30_000))
+        jdbc.update("UPDATE analysis_outbox SET claim_expires_at=now()-interval '1 second' WHERE event_id=?", event.eventId)
+        val second = outbox.claim(1, 30_000).single()
+        assertNotEquals(first.claimToken, second.claimToken)
+        assertEquals(first.event, second.event)
+        assertEquals(false, outbox.markPublished(first))
+        assertEquals(false, outbox.fail(first, IllegalStateException("obsolete")))
+        assertEquals("CLAIMED", outboxState(event.eventId))
+        assertEquals(true, outbox.markPublished(second))
+        assertEquals(false, outbox.markPublished(first))
+        assertEquals("PUBLISHED", outboxState(event.eventId))
+    }
+
+    @Test
+    fun concurrentRelaysCannotClaimTheSameEventAndAmbiguousPublishKeepsItsId() {
+        val event = outboxEvent()
+        TransactionTemplate(transactionManager).execute { outbox.enqueue(event) }
+        val claims = race { outbox.claim(1, 30_000) }
+        assertEquals(1, claims.flatten().size)
+        val first = claims.flatten().single()
+        val publishedPayload = first.event.toFields() // Simulate Redis accepting before local finalization.
+        jdbc.update("UPDATE analysis_outbox SET claim_expires_at=now()-interval '1 second' WHERE event_id=?", event.eventId)
+        val retry = outbox.claim(1, 30_000).single()
+        assertEquals(publishedPayload, retry.event.toFields())
+        assertEquals(true, outbox.markPublished(retry))
     }
 
     private fun <T> race(action: (Int) -> T): List<T> {
