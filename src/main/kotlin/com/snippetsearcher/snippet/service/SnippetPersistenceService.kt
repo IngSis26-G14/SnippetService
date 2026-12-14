@@ -12,6 +12,8 @@ import java.util.UUID
 class SnippetPersistenceService(
     private val jdbcTemplate: JdbcTemplate,
     private val lifecycle: OwnershipLifecycle,
+    private val configs: AnalysisConfigService,
+    private val producer: AnalysisEventProducer,
 ) {
 
     @Transactional
@@ -22,7 +24,16 @@ class SnippetPersistenceService(
         codeUrl: String,
     ) {
 
-        lifecycle.lockActive(snippetId)
+        // Resolve the trusted owner before acquiring locks.
+        val owner = lifecycle.requireActive(snippetId)
+
+        // Lock configurations before lifecycle and snippet rows.
+        val revisions = configs.lockProducerRevisions(owner)
+
+        check(lifecycle.lockActive(snippetId) == owner) {
+            "Snippet owner changed during source replacement"
+        }
+
         val updatedRows = jdbcTemplate.update(
             """
             UPDATE snippet
@@ -55,6 +66,16 @@ class SnippetPersistenceService(
             """.trimIndent(),
             snippetId,
         )
+
+        if (revisions != null) {
+
+            producer.enqueueSourceChange(
+                snippetId = snippetId,
+                ownerId = owner,
+                sourceRevision = newRevision,
+                revisions = revisions,
+            )
+        }
     }
 
     @Transactional

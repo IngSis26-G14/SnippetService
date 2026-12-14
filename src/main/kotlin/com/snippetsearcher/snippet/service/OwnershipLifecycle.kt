@@ -16,6 +16,8 @@ data class OwnershipRecord(val id: UUID, val owner: String?, val state: String, 
 class OwnershipLifecycle(
     private val jdbc: JdbcTemplate,
     private val snippets: SnippetRepository,
+    private val configs: AnalysisConfigService,
+    private val producer: AnalysisEventProducer,
 ) {
     fun get(id: UUID): OwnershipRecord? = jdbc.query(
         "SELECT snippet_id,owner_id,state,attempts FROM snippet_ownership_lifecycle WHERE snippet_id=?",
@@ -49,18 +51,58 @@ class OwnershipLifecycle(
     }
 
     @Transactional
-    fun activate(id: UUID, owner: String): Boolean =
-        jdbc.update("""
-            UPDATE snippet_ownership_lifecycle SET state='ACTIVE',attempts=0,next_attempt_at=now(),updated_at=now(),last_error=NULL
-            WHERE snippet_id=? AND owner_id=? AND state='PENDING_REGISTRATION'
+    fun activate(id: UUID, owner: String): Boolean {
+
+        val revisions = configs.lockProducerRevisions(owner)
+
+        val changed = jdbc.update("""
+            UPDATE snippet_ownership_lifecycle
+            SET state='ACTIVE',attempts=0,
+                next_attempt_at=now(),updated_at=now(),
+                last_error=NULL
+            WHERE snippet_id=?
+              AND owner_id=?
+              AND state='PENDING_REGISTRATION'
         """.trimIndent(), id, owner) == 1
 
+        if (changed && revisions != null) {
+
+            producer.enqueueActivation(
+                id,
+                owner,
+                revisions,
+            )
+        }
+
+        return changed
+    }
+
     @Transactional
-    fun resolve(id: UUID, owner: String): Boolean =
-        jdbc.update("""
-            UPDATE snippet_ownership_lifecycle SET state='ACTIVE',owner_id=?,attempts=0,next_attempt_at=now(),updated_at=now(),last_error=NULL
-            WHERE snippet_id=? AND owner_id IS NULL AND state='UNRESOLVED'
+    fun resolve(id: UUID, owner: String): Boolean {
+
+        val revisions = configs.lockProducerRevisions(owner)
+
+        val changed = jdbc.update("""
+            UPDATE snippet_ownership_lifecycle
+            SET state='ACTIVE',owner_id=?,attempts=0,
+                next_attempt_at=now(),updated_at=now(),
+                last_error=NULL
+            WHERE snippet_id=?
+              AND owner_id IS NULL
+              AND state='UNRESOLVED'
         """.trimIndent(), owner, id) == 1
+
+        if (changed && revisions != null) {
+
+            producer.enqueueActivation(
+                id,
+                owner,
+                revisions,
+            )
+        }
+
+        return changed
+    }
 
     @Transactional
     fun deleted(id: UUID, owner: String): Boolean =
