@@ -22,6 +22,8 @@ import com.snippetsearcher.snippet.dto.paginatedsnippets.SnippetResponse
 import org.springframework.data.domain.PageRequest
 import org.springframework.data.domain.Sort
 import com.snippetsearcher.snippet.dto.SnippetUIUpdateRequest
+import com.snippetsearcher.snippet.dto.snippets.SnippetPermissionInformation
+import com.snippetsearcher.snippet.models.Snippet
 
 @Service
 class SnippetService(
@@ -210,7 +212,7 @@ class SnippetService(
         }
 
         if (sortBy !in setOf(
-                "name", "createdAt", "updatedAt", "language"
+                "name", "createdAt", "updatedAt", "language", "compliance"
             )
         ) {
             throw ResponseStatusException(
@@ -266,7 +268,14 @@ class SnippetService(
             )
         }
 
-        // 6. Configure sorting
+        // 6. Configure sorting. Compliance lives in the analysis logs, not in the snippet table, so
+        // that order is applied in memory (see listSnippetsByCompliance).
+        if (sortBy == "compliance") {
+            return listSnippetsByCompliance(
+                snippetIds, permissionMap, name, language, page, pageSize, ascending = direction == "asc",
+            )
+        }
+
         val sortProperty = when (sortBy) {
             "language" -> "language.name"
             else -> sortBy
@@ -297,25 +306,7 @@ class SnippetService(
 
         // 8. Convert entities into response DTOs
         val snippets = result.content.map { snippet ->
-
-            val ownership = permissionMap.getValue(snippet.id)
-
-            SnippetResponse(
-                id = snippet.id,
-                name = snippet.name,
-                description = snippet.description,
-                language = snippet.language.name,
-                extension = "ps",
-                version = snippet.version,
-                createdAt = snippet.createdAt.toString(),
-                author = ownership.ownerName
-                    ?: ownership.ownerEmail
-                    ?: ownership.ownerId
-                    ?: "Unknown",
-                compliance = logService
-                    .getLatestLintStatus(snippet.id)
-                    .status,
-            )
+            toSnippetResponse(snippet, permissionMap.getValue(snippet.id), logService.getLatestLintStatus(snippet.id).status)
         }
 
         // 9. Return paginated results
@@ -327,11 +318,68 @@ class SnippetService(
         )
     }
 
+    /**
+     * `sortBy=compliance`: loads every snippet that matches the filters (newest first), orders them
+     * by lint status and pages the result. A user's accessible snippets are a small set, and the
+     * status is already read per snippet for the compliance filter.
+     */
+    private fun listSnippetsByCompliance(
+        snippetIds: List<UUID>,
+        permissionMap: Map<UUID, SnippetPermissionInformation>,
+        name: String?,
+        language: String?,
+        page: Int,
+        pageSize: Int,
+        ascending: Boolean,
+    ): PaginatedSnippetsResponse {
+        val matching = snippetRepository.findFilteredSnippets(
+            snippetIds = snippetIds,
+            name = name?.takeIf { it.isNotBlank() },
+            language = language?.takeIf { it.isNotBlank() },
+            pageable = PageRequest.of(0, Int.MAX_VALUE, Sort.by(Sort.Direction.DESC, "createdAt").and(Sort.by("id"))),
+        ).content
+
+        val withStatus = matching.map { it to logService.getLatestLintStatus(it.id).status }
+        val sorted = ComplianceOrder.sort(withStatus, ascending) { it.second }
+        val pageItems = sorted.drop(page * pageSize).take(pageSize)
+
+        return PaginatedSnippetsResponse(
+            page = page,
+            pageSize = pageSize,
+            count = sorted.size.toLong(),
+            snippets = pageItems.map { (snippet, status) ->
+                toSnippetResponse(snippet, permissionMap.getValue(snippet.id), status)
+            },
+        )
+    }
+
+    private fun toSnippetResponse(
+        snippet: Snippet,
+        ownership: SnippetPermissionInformation,
+        compliance: String,
+    ) = SnippetResponse(
+        id = snippet.id,
+        name = snippet.name,
+        description = snippet.description,
+        language = snippet.language.name,
+        extension = "ps",
+        version = snippet.version,
+        createdAt = snippet.createdAt.toString(),
+        author = ownership.ownerName
+            ?: ownership.ownerEmail
+            ?: ownership.ownerId
+            ?: "Unknown",
+        compliance = compliance,
+    )
+
+    /** Partial update of content, name and description (see [SnippetUIUpdateRequest]). */
     fun updateSnippet(
         snippetId: UUID,
         request: SnippetUIUpdateRequest,
         jwt: Jwt,
     ) {
+        // 0. Reject empty or invalid changes before calling other services
+        val metadata = SnippetMetadataUpdate.from(request)
 
         // 1. Verify write permission
         val permission = authServiceClient.getPermission(
@@ -354,25 +402,33 @@ class SnippetService(
                 "Snippet not found"
             )
 
-        // 3. Validate the new source code
-        val validation = printScriptServiceClient.validate(
-            content = request.content,
-            version = snippet.version,
-        )
+        // 3. New source code: validate it, then store a new revision
+        val content = request.content
+        if (content != null) {
+            val validation = printScriptServiceClient.validate(
+                content = content,
+                version = snippet.version,
+            )
 
-        if (!validation.valid) {
-            throw SnippetValidationException(
-                "Invalid PrintScript source code",
-                validation.errors,
+            if (!validation.valid) {
+                throw SnippetValidationException(
+                    "Invalid PrintScript source code",
+                    validation.errors,
+                )
+            }
+
+            val revision = UUID.randomUUID()
+            val key = assetServiceClient.revisionKey(revision)
+            assetServiceClient.storeAsset(key, content)
+            snippetPersistenceService.replaceSource(
+                snippetId, snippet.sourceRevision, revision, assetServiceClient.codeUrl(key),
             )
         }
 
-        val revision = UUID.randomUUID()
-        val key = assetServiceClient.revisionKey(revision)
-        assetServiceClient.storeAsset(key, request.content)
-        snippetPersistenceService.replaceSource(
-            snippetId, snippet.sourceRevision, revision, assetServiceClient.codeUrl(key),
-        )
+        // 4. Name and description
+        if (!metadata.isEmpty) {
+            snippetPersistenceService.updateMetadata(snippetId, metadata)
+        }
     }
 
     fun deleteSnippet(

@@ -55,6 +55,28 @@ class SnippetPersistenceService(
         )
     }
 
+    /** Changes name and/or description; [update] fields that are null/unchanged keep their value. */
+    @Transactional
+    fun updateMetadata(snippetId: UUID, update: SnippetMetadataUpdate) {
+        val updatedRows = jdbcTemplate.update(
+            """
+            UPDATE snippet
+            SET name = COALESCE(?, name),
+                description = CASE WHEN ? THEN ? ELSE description END,
+                updated_at = ?
+            WHERE id = ?
+            """.trimIndent(),
+            update.name,
+            update.descriptionChanged,
+            update.description,
+            LocalDateTime.now(),
+            snippetId,
+        )
+        if (updatedRows != 1) {
+            throw ResponseStatusException(HttpStatus.NOT_FOUND, "Snippet not found")
+        }
+    }
+
     @Transactional
     fun deleteSnippetMetadata(snippetId: UUID, expectedRevision: UUID) {
         val revisions = jdbcTemplate.queryForList(
