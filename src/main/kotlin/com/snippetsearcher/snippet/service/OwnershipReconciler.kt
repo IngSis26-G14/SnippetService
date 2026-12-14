@@ -35,7 +35,11 @@ class OwnershipReconciler(
                 }
             } catch (exception: Exception) {
                 logger.warn("Ownership reconciliation failed for {} in {}", record.id, record.state)
-                lifecycle.fail(record, exception)
+                try {
+                    lifecycle.fail(record, exception)
+                } catch (recordingFailure: Exception) {
+                    logger.warn("Could not record ownership retry for {}", record.id, recordingFailure)
+                }
             }
         }
     }

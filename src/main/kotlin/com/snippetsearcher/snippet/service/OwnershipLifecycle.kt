@@ -6,6 +6,7 @@ import org.springframework.http.HttpStatus
 import org.springframework.jdbc.core.JdbcTemplate
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
+import org.springframework.transaction.annotation.Propagation
 import org.springframework.web.server.ResponseStatusException
 import java.util.UUID
 
@@ -28,7 +29,7 @@ class OwnershipLifecycle(
         return record.owner!!
     }
 
-    @Transactional
+    @Transactional(propagation = Propagation.MANDATORY)
     fun lockActive(id: UUID): String {
         val record = jdbc.query(
             "SELECT owner_id,state FROM snippet_ownership_lifecycle WHERE snippet_id=? FOR UPDATE",
@@ -50,21 +51,21 @@ class OwnershipLifecycle(
     @Transactional
     fun activate(id: UUID, owner: String): Boolean =
         jdbc.update("""
-            UPDATE snippet_ownership_lifecycle SET state='ACTIVE',updated_at=now(),last_error=NULL
+            UPDATE snippet_ownership_lifecycle SET state='ACTIVE',attempts=0,next_attempt_at=now(),updated_at=now(),last_error=NULL
             WHERE snippet_id=? AND owner_id=? AND state='PENDING_REGISTRATION'
         """.trimIndent(), id, owner) == 1
 
     @Transactional
     fun resolve(id: UUID, owner: String): Boolean =
         jdbc.update("""
-            UPDATE snippet_ownership_lifecycle SET state='ACTIVE',owner_id=?,updated_at=now(),last_error=NULL
+            UPDATE snippet_ownership_lifecycle SET state='ACTIVE',owner_id=?,attempts=0,next_attempt_at=now(),updated_at=now(),last_error=NULL
             WHERE snippet_id=? AND owner_id IS NULL AND state='UNRESOLVED'
         """.trimIndent(), owner, id) == 1
 
     @Transactional
     fun deleted(id: UUID, owner: String): Boolean =
         jdbc.update("""
-            UPDATE snippet_ownership_lifecycle SET state='DELETED',updated_at=now(),last_error=NULL
+            UPDATE snippet_ownership_lifecycle SET state='DELETED',attempts=0,next_attempt_at=now(),updated_at=now(),last_error=NULL
             WHERE snippet_id=? AND owner_id=? AND state='PENDING_DELETION'
         """.trimIndent(), id, owner) == 1
 
@@ -80,9 +81,11 @@ class OwnershipLifecycle(
             UPDATE snippet_ownership_lifecycle SET attempts=attempts+1,
                 next_attempt_at=now() + (? * interval '1 second'),
                 updated_at=now(),last_error=?
-            WHERE snippet_id=? AND state=? AND attempts=?
+            WHERE snippet_id=? AND owner_id IS NOT DISTINCT FROM ?
+              AND state IN ('UNRESOLVED','PENDING_REGISTRATION','PENDING_DELETION')
+              AND state=? AND attempts=?
         """.trimIndent(), delay,
-            diagnostic.take(255), record.id, record.state, record.attempts)
+            diagnostic.take(255), record.id, record.owner, record.state, record.attempts)
     }
 
     fun eligible(limit: Int): List<OwnershipRecord> = jdbc.query("""

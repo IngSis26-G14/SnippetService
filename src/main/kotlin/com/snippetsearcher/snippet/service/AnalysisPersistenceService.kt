@@ -35,7 +35,9 @@ class AnalysisPersistenceService(
         configService.requireCurrent(configSnapshot)
 
         // 2. Lock and verify source revision
-        lifecycle.lockActive(snippetId)
+        if (lifecycle.lockActive(snippetId) != configSnapshot.ownerId) {
+            throw ResponseStatusException(HttpStatus.CONFLICT, "Snippet owner changed during formatting")
+        }
         val snippet = snippetRepository.lockSourceRevision(
             snippetId,
             expectedRevision,
@@ -71,7 +73,9 @@ class AnalysisPersistenceService(
         configService.requireCurrent(configSnapshot)
 
         // 2. Lock and verify source revision
-        lifecycle.lockActive(snippetId)
+        if (lifecycle.lockActive(snippetId) != configSnapshot.ownerId) {
+            throw ResponseStatusException(HttpStatus.CONFLICT, "Snippet owner changed during linting")
+        }
         val snippet = snippetRepository.lockSourceRevision(
             snippetId,
             expectedRevision,

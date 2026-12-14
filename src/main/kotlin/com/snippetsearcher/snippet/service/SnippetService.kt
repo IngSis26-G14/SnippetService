@@ -85,12 +85,18 @@ class SnippetService(
         assetServiceClient.storeAsset(key, request.code)
         // A commit failure can have an unknown outcome. Retain the uploaded bytes.
         lifecycle.create(snippet, ownerId)
+        val registration = lifecycle.get(snippetId)!!
         try {
             authServiceClient.registerSnippet(snippetId, ownerId)
             if (lifecycle.activate(snippetId, ownerId)) return Created(snippetId.toString())
         } catch (exception: Exception) {
             logger.warn("Ownership registration pending for {}", snippetId)
-            lifecycle.fail(lifecycle.get(snippetId)!!, exception)
+            lifecycle.fail(registration, exception)
+        }
+        val current = lifecycle.get(snippetId)
+        if (current?.state == "ACTIVE" && current.owner == ownerId) return Created(snippetId.toString())
+        if (current?.state != "PENDING_REGISTRATION" || current.owner != ownerId) {
+            throw ResponseStatusException(HttpStatus.CONFLICT, "Ownership registration changed unexpectedly")
         }
         throw PendingCreation(snippetId)
     }
@@ -405,12 +411,17 @@ class SnippetService(
             "DELETED" -> return
             "PENDING_DELETION" -> Unit
         }
+        val current = lifecycle.get(snippetId)
+        if (current?.state == "DELETED" && current.owner == requester) return
+        val deletion = current
+            ?.takeIf { it.state == "PENDING_DELETION" && it.owner == requester }
+            ?: throw ResponseStatusException(HttpStatus.CONFLICT, "Ownership deletion changed unexpectedly")
         try {
             authServiceClient.unregisterSnippet(snippetId, requester)
             lifecycle.deleted(snippetId, requester)
         } catch (exception: Exception) {
             logger.warn("Permission cleanup pending for {}", snippetId)
-            lifecycle.get(snippetId)?.let { lifecycle.fail(it, exception) }
+            lifecycle.fail(deletion, exception)
         }
     }
 }

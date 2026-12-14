@@ -139,7 +139,10 @@ class SnippetAnalysisService(
         ownerRequired: Boolean = false,
     ): Snippet {
 
-        lifecycle.requireActive(snippetId)
+        val durableOwner = lifecycle.requireActive(snippetId)
+        if (ownerRequired && durableOwner != authenticatedUserProvider.getUserId(jwt)) {
+            throw ResponseStatusException(HttpStatus.FORBIDDEN, "Snippet owner does not match authenticated user")
+        }
         val permission =
             authServiceClient.getPermission(
                 snippetId,

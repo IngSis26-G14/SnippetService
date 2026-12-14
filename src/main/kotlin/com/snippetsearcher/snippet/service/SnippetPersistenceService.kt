@@ -69,7 +69,8 @@ class SnippetPersistenceService(
         }
 
         val changed = jdbcTemplate.update("""
-            UPDATE snippet_ownership_lifecycle SET state='PENDING_DELETION', updated_at=now()
+            UPDATE snippet_ownership_lifecycle SET state='PENDING_DELETION', attempts=0,
+                next_attempt_at=now(), last_error=NULL, updated_at=now()
             WHERE snippet_id=? AND owner_id=? AND state='ACTIVE'
         """.trimIndent(), snippetId, owner)
         if (changed != 1) throw ResponseStatusException(HttpStatus.CONFLICT, "Ownership changed")

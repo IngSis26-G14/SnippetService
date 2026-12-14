@@ -26,16 +26,18 @@ UUID keys. Run all instances on the revision-aware version before accepting writ
 
 An update commits the new pointer, revision, and invalidation of format/lint results in one
 PostgreSQL transaction. Competing edits based on the same revision return 409 for the loser.
-Formatting and linting lock the matching revision before saving results. User rule changes
-still need configuration revisions to invalidate results computed with obsolete settings.
+Formatting and linting lock the matching source and configuration revisions before saving results.
 
 Deletion removes metadata before asking Auth-service to remove permissions. Creation registers
-ownership after metadata commits. Failures between services still require reconciliation.
+ownership after metadata commits. V7 reconciles failures between these services.
 Historical, deleted, and failed-upload assets are retained for in-flight readers and ambiguous
-commits. Until reconciliation exists, reclaim assets only during offline maintenance with
+commits. Reclaim assets only during offline maintenance with
 writers and readers drained, after checking current database pointers and backup retention.
 
 ## Ownership lifecycle (V7)
+
+Deploy AuthService V7A before SnippetService V7B. Stop older SnippetService instances before
+applying migration V7; they must not continue writing snippets without lifecycle rows.
 
 Flyway V7 places existing snippets in UNRESOLVED without inventing an owner. The scheduled
 worker resolves them through Auth-service's internal owner endpoint. They become readable
@@ -45,6 +47,9 @@ has an uncertain outcome, POST /snippets returns HTTP 202 with
 `{"id":"<uuid>","status":"PENDING_REGISTRATION"}`. The owner can query
 GET /snippets/{id}/status using a human access token. Once ACTIVE, normal POST /snippets
 returns the existing HTTP 201 body `{"id":"<uuid>"}`.
+The frontend must distinguish 201 from 202 and poll the owner-only status endpoint for
+pending creations. Existing snippets are temporarily unavailable until trusted owner
+reconciliation succeeds.
 
 Deletion checks both the human OWNER permission and the immutable local owner. It commits
 metadata cleanup and PENDING_DELETION together, then retries remote unregistration. Owner
