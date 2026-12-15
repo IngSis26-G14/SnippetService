@@ -16,4 +16,7 @@ data class SnippetContentDto(
     val compliance: String,
     val createdAt: LocalDateTime,
     val updatedAt: LocalDateTime,
+    val lastEngineValidation: EngineValidationSummary? = null,
 )
+
+data class EngineValidationSummary(val engineVersion: String, val valid: Boolean)

@@ -27,6 +27,7 @@ import com.snippetsearcher.snippet.repository.LanguageRepository
 import com.snippetsearcher.snippet.repository.SnippetRepository
 import com.snippetsearcher.snippet.service.AnalysisConfigService
 import com.snippetsearcher.snippet.service.LogService
+import com.snippetsearcher.snippet.service.EngineRevalidationPersistence
 import com.snippetsearcher.snippet.service.OwnershipLifecycle
 import com.snippetsearcher.snippet.service.SnippetPersistenceService
 import com.snippetsearcher.snippet.service.SnippetService
@@ -80,6 +81,7 @@ import kotlin.test.assertTrue
     "services.api-key=test-only",
 ])
 class AutomaticAnalysisEventProducerTests {
+    @Autowired lateinit var revalidation: EngineRevalidationPersistence
     @Autowired lateinit var lifecycle: OwnershipLifecycle
     @Autowired lateinit var configs: AnalysisConfigService
     @Autowired lateinit var snippets: SnippetRepository
@@ -113,6 +115,43 @@ class AutomaticAnalysisEventProducerTests {
     @AfterEach
     fun clearOutbox() {
         jdbc.update("DELETE FROM analysis_outbox")
+    }
+
+    @Test
+    fun revalidationKeepsTerminalResultAcrossRetriesAndIgnoresSupersededSources() {
+        val fixture = seedActive()
+        markCompliance(fixture, valid = true)
+        fun candidate(version: String) =
+            revalidation.eligible(version, 1000).single { it.snippetId == fixture.id }
+
+        val old = candidate("1.1.4")
+        val valid = ValidationResponse(true, emptyList())
+        assertTrue(revalidation.complete(old, valid))
+        val current = candidate("1.1.5")
+        val invalid = ValidationResponse(false, listOf(ValidationError("Syntax changed", 1, 1, "syntax")))
+        revalidation.retry(current, IllegalStateException())
+        assertEquals("1.1.4", revalidation.lastCompleted(fixture.id, fixture.revision)?.engineVersion)
+        assertTrue(revalidation.complete(current, invalid))
+        assertEquals(false, revalidation.lastCompleted(fixture.id, fixture.revision)?.valid)
+        assertEquals(false, revalidation.complete(current, valid))
+        revalidation.retry(current, IllegalStateException())
+
+        val stale = candidate("1.1.6")
+        val states = {
+            jdbc.query(
+                "SELECT engine_version, state, attempts FROM engine_revalidation WHERE snippet_id=? ORDER BY engine_version",
+                { row, _ -> Triple(row.getString(1), row.getString(2), row.getInt(3)) }, fixture.id,
+            )
+        }
+        val expected = listOf(Triple("1.1.4", "VALID", 1), Triple("1.1.5", "INVALID", 2))
+        assertEquals(expected, states())
+        assertEquals("valid", logs.getLatestLintStatus(fixture.id, fixture.owner, fixture.revision).status)
+        val replacement = replaceSource(fixture)
+        assertEquals(false, revalidation.complete(stale, valid))
+        revalidation.retry(stale, IllegalStateException())
+        assertEquals(expected, states())
+        assertEquals(replacement, candidate("1.1.5").sourceRevision)
+        assertEquals(null, revalidation.lastCompleted(fixture.id, replacement))
     }
 
     @Test

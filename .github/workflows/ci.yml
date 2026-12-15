@@ -28,3 +28,11 @@ jobs:
 
       - name: Check
         run: ./gradlew check --no-daemon
+
+      - name: Verify coverage report
+        run: test -s build/reports/jacoco/test/jacocoTestReport.xml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: build/reports/jacoco/test/
+          if-no-files-found: error
