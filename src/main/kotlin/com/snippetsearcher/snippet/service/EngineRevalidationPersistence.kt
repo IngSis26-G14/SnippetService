@@ -1,5 +1,6 @@
 package com.snippetsearcher.snippet.service
 
+import com.snippetsearcher.snippet.dto.EngineValidationSummary
 import com.snippetsearcher.snippet.dto.validation.ValidationResponse
 import com.snippetsearcher.snippet.repository.SnippetRepository
 import org.springframework.jdbc.core.JdbcTemplate
@@ -22,6 +23,18 @@ class EngineRevalidationPersistence(
     private val lifecycle: OwnershipLifecycle,
     private val logs: LogService,
 ) {
+    // Historical evidence for this exact source, not a claim about a pending or undiscovered release.
+    fun lastCompleted(snippetId: UUID, sourceRevision: UUID): EngineValidationSummary? = jdbc.query(
+        """
+        SELECT engine_version, state FROM engine_revalidation
+        WHERE snippet_id = ? AND source_revision = ? AND completed_at IS NOT NULL
+        ORDER BY completed_at DESC, engine_version DESC
+        LIMIT 1
+        """.trimIndent(),
+        { row, _ -> EngineValidationSummary(row.getString(1), row.getString(2) == "VALID") },
+        snippetId, sourceRevision,
+    ).firstOrNull()
+
     // Absence of a ledger row means work is due. A pending row holds durable retry metadata.
     fun eligible(engine: String, limit: Int): List<EngineValidationCandidate> = jdbc.query(
         """
