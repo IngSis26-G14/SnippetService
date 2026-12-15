@@ -35,6 +35,7 @@ class SnippetService(
     private val logService: LogService,
     private val snippetPersistenceService: SnippetPersistenceService,
     private val lifecycle: OwnershipLifecycle,
+    private val engineHistory: EngineRevalidationPersistence,
     private val userProvider: com.snippetsearcher.snippet.security.AuthenticatedUserProvider,
 ) {
 
@@ -153,6 +154,7 @@ class SnippetService(
         )
         // 6. Build the response
         return SnippetContentDto(
+            lastEngineValidation = engineHistory.lastCompleted(snippet.id, snippet.sourceRevision),
             id = snippet.id,
             name = snippet.name,
             description = snippet.description,

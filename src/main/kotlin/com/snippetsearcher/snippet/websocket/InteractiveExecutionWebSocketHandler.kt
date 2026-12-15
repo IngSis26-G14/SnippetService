@@ -237,7 +237,8 @@ class InteractiveExecutionWebSocketHandler(
             }
         }
         if (!admitted) { fail(c, "Connection limit reached"); return }
-        if (!isActive(c)) return
+        // The container can mark the session closed before dispatching its close callback.
+        if (!connected()) return
         val future = upstream.connect(DownstreamListener(c))
         // Keep this completion callback even if cleanup wins before registration.
         future.whenComplete { socket, _ -> if (socket != null && !isActive(c)) socket.abort() }
@@ -256,7 +257,7 @@ class InteractiveExecutionWebSocketHandler(
             "type" to "START", "version" to source.version, "content" to source.content,
         ))
         synchronized(c.downstreamWriteLock) {
-            if (!isActive(c)) return
+            if (!connected()) return
             if (!expiry.isAfter(Instant.now())) { fail(c, "Authentication expired"); return }
             socket.sendText(start, true).orTimeout(5, TimeUnit.SECONDS).get(6, TimeUnit.SECONDS)
         }

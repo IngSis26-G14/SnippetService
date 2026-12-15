@@ -28,6 +28,7 @@ import org.springframework.security.oauth2.core.*
 import org.springframework.test.context.DynamicPropertyRegistry
 import org.springframework.test.context.DynamicPropertySource
 import org.springframework.test.context.bean.override.mockito.MockitoBean
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean
 import org.springframework.web.socket.CloseStatus
 import org.springframework.web.socket.TextMessage
 import org.springframework.web.socket.WebSocketSession
@@ -92,6 +93,7 @@ class InteractiveExecutionGatewayTests {
     @MockitoBean private lateinit var snippets: SnippetRepository
     @MockitoBean private lateinit var lifecycle: OwnershipLifecycle
     @MockitoBean private lateinit var interactiveClient: PrintScriptInteractiveClient
+    @MockitoSpyBean private lateinit var browserGateway: InteractiveExecutionWebSocketHandler
     @MockitoBean private lateinit var progressive: ProgressiveTestExecutionService
     private val id = UUID.randomUUID()
     private val revision = UUID.randomUUID()
@@ -702,16 +704,29 @@ class InteractiveExecutionGatewayTests {
         setupAuthorized()
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
+        // Receiving a close frame on the client can precede Tomcat's server-side callback.
+        val disconnected = CountDownLatch(1)
+        val placeholder = Mockito.mock(WebSocketSession::class.java)
+        Mockito.doAnswer {
+            val result = it.callRealMethod()
+            disconnected.countDown()
+            result
+        }.`when`(browserGateway).afterConnectionClosed(
+            Mockito.any(WebSocketSession::class.java) ?: placeholder,
+            Mockito.any(CloseStatus::class.java) ?: CloseStatus.NORMAL,
+        )
         Mockito.doAnswer {
             entered.countDown()
-            check(release.await(5, TimeUnit.SECONDS))
+            check(release.await(10, TimeUnit.SECONDS))
             source
         }.`when`(assets).getAsset("$revision.ps")
         val (socket, receiver) = connect(); start(socket)
         assertTrue(entered.await(5, TimeUnit.SECONDS))
-        socket.sendClose(WebSocket.NORMAL_CLOSURE, "").get(5, TimeUnit.SECONDS)
-        receiver.closed.get(5, TimeUnit.SECONDS)
-        release.countDown()
+        try {
+            socket.sendClose(WebSocket.NORMAL_CLOSURE, "").get(5, TimeUnit.SECONDS)
+            receiver.closed.get(5, TimeUnit.SECONDS)
+            assertTrue(disconnected.await(5, TimeUnit.SECONDS))
+        } finally { release.countDown() }
         Mockito.verify(interactiveClient, Mockito.after(500).never())
             .connect(Mockito.any(WebSocket.Listener::class.java) ?: object : WebSocket.Listener {})
         assertTrue(upstream.starts.isEmpty())

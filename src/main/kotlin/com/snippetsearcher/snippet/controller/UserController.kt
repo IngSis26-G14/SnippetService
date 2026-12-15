@@ -10,6 +10,7 @@ import org.springframework.web.bind.annotation.RequestMapping
 import org.springframework.web.bind.annotation.RequestParam
 import org.springframework.web.bind.annotation.RestController
 import org.springframework.web.server.ResponseStatusException
+import org.springframework.web.service.annotation.GetExchange
 
 @RestController
 @RequestMapping("/users")
@@ -47,4 +48,15 @@ class UserController(
             jwt = jwt,
         )
     }
+
+    @GetMapping("/topo")
+    fun helloTopo(
+    ): String {
+        return "hola"
+    }
+
+    @GetMapping("/error")
+        fun error(){
+            throw IllegalStateException("Error")
+        }
 }

@@ -56,6 +56,42 @@ class LogService(
         return savedLog
     }
 
+    @Transactional
+    fun logEngineValidation(
+        snippet: Snippet,
+        errors: List<ValidationError>,
+        engineVersion: String,
+    ): Log {
+        val tag =
+            tagRepository.findByName("validation")
+                ?: throw IllegalStateException("Tag 'validation' not found. Please seed the database.")
+
+        val log =
+            Log(
+                id = UUID.randomUUID(),
+                tag = tag,
+                snippet = snippet,
+                test = null,
+                date = LocalDateTime.now(),
+                sourceRevision = snippet.sourceRevision,
+            )
+
+        val savedLog = logRepository.saveAndFlush(log)
+
+        val status = if (errors.isEmpty()) "valid" else "invalid"
+        saveData(savedLog, "status", status)
+        saveData(savedLog, "engine_version", engineVersion)
+
+        errors.forEachIndexed { index, error ->
+            saveData(savedLog, "error_${index}_message", error.message)
+            saveData(savedLog, "error_${index}_rule", error.rule)
+            error.line?.let { saveData(savedLog, "error_${index}_line", it.toString()) }
+            error.column?.let { saveData(savedLog, "error_${index}_column", it.toString()) }
+        }
+
+        return savedLog
+    }
+
     // Resultado del formateo de un snippet
     @Transactional
     fun logFormatting(
