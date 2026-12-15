@@ -17,6 +17,10 @@ import com.snippetsearcher.snippet.dto.validation.FormatResponse
 import com.snippetsearcher.snippet.dto.validation.LintResponse
 import tools.jackson.databind.JsonNode
 
+data class EngineVersionResponse(val engineVersion: String)
+
+private const val ENGINE_HEADER = "X-PrintScript-Engine-Version"
+
 @Component
 class PrintScriptServiceClient(
     restClientBuilder: RestClient.Builder,
@@ -63,6 +67,43 @@ class PrintScriptServiceClient(
 
             response
         }
+    }
+
+    fun engineVersion(): String = callPrintScriptService {
+        val response = client.get()
+            .uri("/api/printscript/version")
+            .accept(MediaType.APPLICATION_JSON)
+            .retrieve()
+            .body(EngineVersionResponse::class.java)
+            ?: throw ResponseStatusException(HttpStatus.BAD_GATEWAY, "Missing engine version")
+        requireEngineVersion(response.engineVersion)
+    }
+
+    fun validateForEngine(content: String, version: String, expectedEngine: String): ValidationResponse =
+        callPrintScriptService {
+            val response = client.post()
+                .uri("/api/printscript/validate")
+                .contentType(MediaType.APPLICATION_JSON)
+                .accept(MediaType.APPLICATION_JSON)
+                .body(ValidationRequest(version = version, content = content))
+                .retrieve()
+                .toEntity(ValidationResponse::class.java)
+            if (response.headers.getFirst(ENGINE_HEADER) != expectedEngine) {
+                throw ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Engine changed during validation")
+            }
+            val result = response.body
+                ?: throw ResponseStatusException(HttpStatus.BAD_GATEWAY, "Missing validation result")
+            if (result.valid != result.errors.isEmpty()) {
+                throw ResponseStatusException(HttpStatus.BAD_GATEWAY, "Inconsistent validation response")
+            }
+            result
+        }
+
+    private fun requireEngineVersion(value: String): String {
+        if (!value.matches(Regex("[0-9]+[.][0-9]+[.][0-9]+[A-Za-z0-9.+-]*")) || value.length > 100) {
+            throw ResponseStatusException(HttpStatus.BAD_GATEWAY, "Invalid engine version")
+        }
+        return value
     }
 
     private fun <T> callPrintScriptService(
