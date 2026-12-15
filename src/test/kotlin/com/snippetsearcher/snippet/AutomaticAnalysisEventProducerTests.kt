@@ -130,7 +130,9 @@ class AutomaticAnalysisEventProducerTests {
         val current = candidate("1.1.5")
         val invalid = ValidationResponse(false, listOf(ValidationError("Syntax changed", 1, 1, "syntax")))
         revalidation.retry(current, IllegalStateException())
+        assertEquals("1.1.4", revalidation.lastCompleted(fixture.id, fixture.revision)?.engineVersion)
         assertTrue(revalidation.complete(current, invalid))
+        assertEquals(false, revalidation.lastCompleted(fixture.id, fixture.revision)?.valid)
         assertEquals(false, revalidation.complete(current, valid))
         revalidation.retry(current, IllegalStateException())
 
@@ -149,6 +151,7 @@ class AutomaticAnalysisEventProducerTests {
         revalidation.retry(stale, IllegalStateException())
         assertEquals(expected, states())
         assertEquals(replacement, candidate("1.1.5").sourceRevision)
+        assertEquals(null, revalidation.lastCompleted(fixture.id, replacement))
     }
 
     @Test
